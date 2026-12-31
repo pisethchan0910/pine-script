@@ -1,0 +1,72 @@
+// =============================================================================
+//  90 - VISUALS (1m layer)
+//
+//  15m drawings (OB boxes, sweep $, BOS, BSL/SSL) are made in 30-htf15 when
+//  their events happen. This file draws the 1m layer. Everything goes through
+//  the keepBox / keepLine / keepLabel recyclers so the 300-object budget never
+//  runs out and drawing silently stops on a long 1m chart.
+// =============================================================================
+
+// --- 1m MSS ------------------------------------------------------------------
+if i_showMss and mssLong and not na(brkUpFrom)
+    keepLine(line.new(brkUpFrom, brkUpLvl, bar_index, brkUpLvl, color = color.new(#089981, 0), width = 1, style = line.style_solid))
+    keepLabel(label.new(bar_index, brkUpLvl, "MSS", style = label.style_label_down, color = color.new(#089981, 100), textcolor = color.new(#089981, 0), size = size.tiny))
+if i_showMss and mssShort and not na(brkDnFrom)
+    keepLine(line.new(brkDnFrom, brkDnLvl, bar_index, brkDnLvl, color = color.new(#f23645, 0), width = 1, style = line.style_solid))
+    keepLabel(label.new(bar_index, brkDnLvl, "MSS", style = label.style_label_up, color = color.new(#f23645, 100), textcolor = color.new(#f23645, 0), size = size.tiny))
+
+// --- 1m FVG + its 50% line -----------------------------------------------------
+if i_showFvg and fvgLong
+    keepBox(box.new(bar_index - 2, fvgLTop, bar_index + i_cancelBars, fvgLBot, border_color = color.new(i_colFvg, 40), bgcolor = i_colFvg, text = "1m FVG", text_size = size.tiny, text_color = color.new(color.white, 30), text_halign = text.align_right))
+    keepLine(line.new(bar_index - 2, fvgLCe, bar_index + i_cancelBars, fvgLCe, color = color.new(#2962ff, 0), style = line.style_dashed, width = 1))
+    keepLabel(label.new(bar_index + i_cancelBars, fvgLCe, "50%", style = label.style_label_left, color = color.new(#2962ff, 100), textcolor = color.new(#2962ff, 0), size = size.tiny))
+if i_showFvg and fvgShort
+    keepBox(box.new(bar_index - 2, fvgSTop, bar_index + i_cancelBars, fvgSBot, border_color = color.new(i_colFvg, 40), bgcolor = i_colFvg, text = "1m FVG", text_size = size.tiny, text_color = color.new(color.white, 30), text_halign = text.align_right))
+    keepLine(line.new(bar_index - 2, fvgSCe, bar_index + i_cancelBars, fvgSCe, color = color.new(#2962ff, 0), style = line.style_dashed, width = 1))
+    keepLabel(label.new(bar_index + i_cancelBars, fvgSCe, "50%", style = label.style_label_left, color = color.new(#2962ff, 100), textcolor = color.new(#2962ff, 0), size = size.tiny))
+
+// --- Live order / trade levels -------------------------------------------------
+bool showL = i_showTrade and stL == 3
+bool showS = i_showTrade and stS == 3
+plot(showL ? entL : showS ? entS : na, "Entry",  color = color.new(#2962ff, 0), style = plot.style_linebr, linewidth = 1)
+plot(showL ? slL  : showS ? slS  : na, "Stop",   color = color.new(#f23645, 0), style = plot.style_linebr, linewidth = 1)
+plot(showL ? tpL  : showS ? tpS  : na, "Target", color = color.new(#089981, 0), style = plot.style_linebr, linewidth = 1)
+
+// --- Previous day high / low, labelled with the day's name ---------------------
+// One line per level, starting at the previous day's open and running right.
+// When the day rolls, the old line is closed off and recycled. Once a 15m wick
+// takes the level (pdHTaken / pdLTaken) it turns dotted: that liquidity is gone.
+dayName(int t) =>
+    int d = dayofweek(t, "America/New_York")
+    d == dayofweek.monday ? "Mon" : d == dayofweek.tuesday ? "Tue" : d == dayofweek.wednesday ? "Wed" : d == dayofweek.thursday ? "Thu" : d == dayofweek.friday ? "Fri" : d == dayofweek.saturday ? "Sat" : "Sun"
+
+var line  pdhLn = na
+var line  pdlLn = na
+var label pdhLb = na
+var label pdlLb = na
+
+bool showPd = i_usePd and i_showLiq and not na(pdH) and not na(pdT0) and not na(pdT1)
+bool pdRoll = showPd and (na(pdT1[1]) or pdT1 != pdT1[1])
+
+if pdRoll
+    if not na(pdhLn)
+        line.set_extend(pdhLn, extend.none)
+        line.set_x2(pdhLn, time)
+        keepLine(pdhLn)
+        line.set_extend(pdlLn, extend.none)
+        line.set_x2(pdlLn, time)
+        keepLine(pdlLn)
+        label.delete(pdhLb)
+        label.delete(pdlLb)
+    string dn = dayName(pdT1)
+    pdhLn := line.new(pdT0, pdH, time, pdH, xloc = xloc.bar_time, extend = extend.right, color = i_colBsl, width = 1)
+    pdlLn := line.new(pdT0, pdL, time, pdL, xloc = xloc.bar_time, extend = extend.right, color = i_colSsl, width = 1)
+    pdhLb := label.new(time, pdH, "PDH " + dn, xloc = xloc.bar_time, style = label.style_label_lower_left, color = color.new(i_colBsl, 100), textcolor = i_colBsl, size = size.small)
+    pdlLb := label.new(time, pdL, "PDL " + dn, xloc = xloc.bar_time, style = label.style_label_upper_left, color = color.new(i_colSsl, 100), textcolor = i_colSsl, size = size.small)
+
+// Keep the labels at the right edge, and mark a taken level dotted.
+if showPd and not na(pdhLb)
+    label.set_x(pdhLb, time)
+    label.set_x(pdlLb, time)
+    line.set_style(pdhLn, pdHTaken ? line.style_dotted : line.style_solid)
+    line.set_style(pdlLn, pdLTaken ? line.style_dotted : line.style_solid)

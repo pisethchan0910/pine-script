@@ -1,0 +1,111 @@
+// =============================================================================
+//  60 - FAIR VALUE GAPS
+//
+//  Classic 3-bar imbalance. For a BULLISH FVG the gap is the space between
+//  bar[2]'s high and bar[0]'s low - price skipped that band entirely, leaving
+//  an inefficiency. The middle bar must itself be the displacement candle,
+//  which is what distinguishes a real FVG from an incidental one-bar gap.
+//
+//  CE (consequent encroachment) = the gap midpoint. This is the entry price:
+//  ICT treats the midpoint, not the far edge, as the level price is expected
+//  to respect. Using the far edge gets a better fill on paper and misses most
+//  of the trades in practice.
+//
+//  Deliberately NOT modelled in v1: volume imbalance and opening gap (both are
+//  distinct objects from an FVG), and inverse FVG (IFVG). Held back to keep the
+//  confluence set small enough not to overfit.
+// =============================================================================
+
+float gapUpSize = low - high[2]
+float gapDnSize = low[2] - high
+
+bool fvgUpRaw = gapUpSize > 0 and close[1] > open[1]
+bool fvgDnRaw = gapDnSize > 0 and close[1] < open[1]
+
+bool sizeOkUp = gapUpSize >= i_fvgMinTicks * tick
+bool sizeOkDn = gapDnSize >= i_fvgMinTicks * tick
+bool contigOk = not i_requireContig or contig3
+
+bool newFvgUp = fvgUpRaw and sizeOkUp and contigOk
+bool newFvgDn = fvgDnRaw and sizeOkDn and contigOk
+
+// --- Track the most recent live gap in each direction ------------------------
+var float fvgUpTop = na
+var float fvgUpBot = na
+var float fvgUpCe  = na
+var int   fvgUpBar = na
+var bool  fvgUpLive = false
+
+var float fvgDnTop = na
+var float fvgDnBot = na
+var float fvgDnCe  = na
+var int   fvgDnBar = na
+var bool  fvgDnLive = false
+
+if newFvgUp
+    fvgUpBot  := high[2]
+    fvgUpTop  := low
+    fvgUpCe   := (high[2] + low) / 2.0
+    fvgUpBar  := bar_index
+    fvgUpLive := true
+
+if newFvgDn
+    fvgDnTop  := low[2]
+    fvgDnBot  := high
+    fvgDnCe   := (low[2] + high) / 2.0
+    fvgDnBar  := bar_index
+    fvgDnLive := true
+
+// --- Inverse FVG state -------------------------------------------------------
+// A violated FVG is not merely dead - it flips polarity. A bearish gap that
+// price closes ABOVE becomes bullish support; a bullish gap closed BELOW becomes
+// bearish resistance. The zone keeps the original gap's boundaries.
+var float ifvgUpTop = na
+var float ifvgUpBot = na
+var float ifvgUpCe  = na
+var int   ifvgUpBar = na
+var bool  ifvgUpLive = false
+
+var float ifvgDnTop = na
+var float ifvgDnBot = na
+var float ifvgDnCe  = na
+var int   ifvgDnBar = na
+var bool  ifvgDnLive = false
+
+// --- Invalidate, distinguishing VIOLATION from EXPIRY ------------------------
+// The two outcomes are deliberately separate branches. A gap that is traded
+// through has been rejected by the market and becomes an inverse zone; a gap
+// that simply ages out carries no such information and is discarded. Collapsing
+// both into one condition - as the first version did - throws away every IFVG.
+if fvgUpLive and not na(fvgUpBot)
+    if close < fvgUpBot
+        // Bullish gap violated downward -> bearish IFVG (resistance).
+        ifvgDnTop  := fvgUpTop
+        ifvgDnBot  := fvgUpBot
+        ifvgDnCe   := (fvgUpTop + fvgUpBot) / 2.0
+        ifvgDnBar  := bar_index
+        ifvgDnLive := true
+        fvgUpLive  := false
+    else if bar_index - fvgUpBar > i_fvgTtlBars
+        fvgUpLive := false
+
+if fvgDnLive and not na(fvgDnTop)
+    if close > fvgDnTop
+        // Bearish gap violated upward -> bullish IFVG (support).
+        ifvgUpTop  := fvgDnTop
+        ifvgUpBot  := fvgDnBot
+        ifvgUpCe   := (fvgDnTop + fvgDnBot) / 2.0
+        ifvgUpBar  := bar_index
+        ifvgUpLive := true
+        fvgDnLive  := false
+    else if bar_index - fvgDnBar > i_fvgTtlBars
+        fvgDnLive := false
+
+// An IFVG dies if price closes back through it the other way, or on age.
+if ifvgUpLive and not na(ifvgUpBot)
+    if close < ifvgUpBot or bar_index - ifvgUpBar > i_ifvgTtlBars
+        ifvgUpLive := false
+
+if ifvgDnLive and not na(ifvgDnTop)
+    if close > ifvgDnTop or bar_index - ifvgDnBar > i_ifvgTtlBars
+        ifvgDnLive := false

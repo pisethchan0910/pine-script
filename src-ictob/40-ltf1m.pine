@@ -1,0 +1,212 @@
+// =============================================================================
+//  40 - 1mn ICT ENTRY: OB tap -> MSS -> FVG -> 50% line
+// =============================================================================
+//  One state machine per side, on chart (1m) bars:
+//    0 idle      waiting for a 1m bar to trade into a valid, unused 15m OB
+//    1 armed     inside the OB; waiting for a 1m MSS within i_tapToMss bars
+//    2 MSS       structure shifted; waiting for a 1m FVG within i_mssToFvg bars
+//    3 order     limit resting at the FVG 50% line, or the trade is open
+//
+//  MSS uses the same one-shot LATCH as src/40-structure.pine: the break is
+//  tested against the swing level as it stood coming into the bar, then the
+//  level is consumed, and only then are newly confirmed pivots registered. A
+//  plain crossover against a mutating swing level fabricates breaks whenever a
+//  new, lower pivot is registered.
+// =============================================================================
+
+// --- 1m swing structure (latched) --------------------------------------------
+var float ltfHi    = na
+var int   ltfHiBar = na
+var bool  ltfHiBrk = true
+var float ltfLo    = na
+var int   ltfLoBar = na
+var bool  ltfLoBrk = true
+
+bool ltfBrkUp = not ltfHiBrk and not na(ltfHi) and close > ltfHi
+bool ltfBrkDn = not ltfLoBrk and not na(ltfLo) and close < ltfLo
+// Remember the level that broke, for drawing, before pivots overwrite it.
+float brkUpLvl  = ltfHi
+int   brkUpFrom = ltfHiBar
+float brkDnLvl  = ltfLo
+int   brkDnFrom = ltfLoBar
+
+if ltfBrkUp
+    ltfHiBrk := true
+if ltfBrkDn
+    ltfLoBrk := true
+
+if not na(ltfPivHi)
+    ltfHi    := ltfPivHi
+    ltfHiBar := bar_index - i_ltfPiv
+    ltfHiBrk := false
+if not na(ltfPivLo)
+    ltfLo    := ltfPivLo
+    ltfLoBar := bar_index - i_ltfPiv
+    ltfLoBrk := false
+
+bool dispOk = not i_reqDisp or body1 >= atr1 * i_dispAtr
+
+// --- 1m FVG (3-bar imbalance, middle bar is the displacement) -----------------
+float fvgUpSz = low - high[2]
+float fvgDnSz = low[2] - high
+bool  fvgUp1  = fvgUpSz > 0 and close[1] > open[1] and fvgUpSz >= i_fvgMinTicks * tick
+bool  fvgDn1  = fvgDnSz > 0 and close[1] < open[1] and fvgDnSz >= i_fvgMinTicks * tick
+
+// --- Helpers -------------------------------------------------------------------
+// First active, unused OB this bar trades into. Pure: returns the OB or na.
+firstTap(array<OB> list) =>
+    OB found = na
+    if not na(list) and array.size(list) > 0
+        for k = 0 to array.size(list) - 1
+            OB o = array.get(list, k)
+            if not o.used and not o.dead and low <= o.top and high >= o.bot
+                found := o
+                break
+    found
+
+// Nearest unswept 15m buyside liquidity above px (longs' target), or na.
+nearestBsl(float px) =>
+    float best = na
+    if array.size(bslPools) > 0
+        for k = 0 to array.size(bslPools) - 1
+            float p = array.get(bslPools, k).px
+            if p > px and (na(best) or p < best)
+                best := p
+    if i_usePd and not pdHTaken and not na(pdH) and pdH > px and (na(best) or pdH < best)
+        best := pdH
+    best
+
+// Nearest unswept 15m sellside liquidity below px (shorts' target), or na.
+nearestSsl(float px) =>
+    float best = na
+    if array.size(sslPools) > 0
+        for k = 0 to array.size(sslPools) - 1
+            float p = array.get(sslPools, k).px
+            if p < px and (na(best) or p > best)
+                best := p
+    if i_usePd and not pdLTaken and not na(pdL) and pdL < px and (na(best) or pdL > best)
+        best := pdL
+    best
+
+// --- State -------------------------------------------------------------------
+var int   stL    = 0
+var OB    obL    = na
+var int   stLBar = na
+var float fvgLTop = na
+var float fvgLBot = na
+var float fvgLCe  = na
+var float entL = na
+var float slL  = na
+var float tpL  = na
+
+var int   stS    = 0
+var OB    obS    = na
+var int   stSBar = na
+var float fvgSTop = na
+var float fvgSBot = na
+var float fvgSCe  = na
+var float entS = na
+var float slS  = na
+var float tpS  = na
+
+// Events this bar (read by orders / plots / alerts)
+bool mssLong  = false
+bool mssShort = false
+bool fvgLong  = false
+bool fvgShort = false
+bool placeL   = false
+bool placeS   = false
+
+// =============================================================================
+//  1m ONLY. The entry model reads the chart's own candles, so on any other
+//  chart it would detect a 1H (or 5m, ...) MSS and FVG and label them 1m. The
+//  state machines therefore never ARM unless the chart is 1m - with no tap,
+//  there is no MSS, no FVG, no 50% line and no order. The 15m / 1H / 4H / daily
+//  context is fetched from its own timeframe and keeps drawing on any chart.
+// =============================================================================
+
+// =============================================================================
+//  LONG: bullish 15m OB
+// =============================================================================
+if stL == 0 and chartIs1m
+    OB t = firstTap(bullObs)
+    if not na(t)
+        stL    := 1
+        obL    := t
+        stLBar := bar_index
+        cTap   += 1
+
+if stL == 1
+    if obL.dead or obL.used or bar_index - stLBar > i_tapToMss
+        stL := 0
+        obL := na
+    else if ltfBrkUp and dispOk
+        mssLong := true
+        cMss    += 1
+        stL     := 2
+        stLBar  := bar_index
+
+if stL == 2
+    if obL.dead or obL.used or bar_index - stLBar > i_mssToFvg
+        stL := 0
+        obL := na
+    else if fvgUp1
+        fvgLong := true
+        cFvg    += 1
+        fvgLTop := low
+        fvgLBot := high[2]
+        fvgLCe  := (low + high[2]) / 2.0
+        entL    := fvgLCe
+        float stopRef = i_slBeyondSweep ? math.min(obL.bot, obL.sweepPx) : obL.bot
+        slL     := stopRef - i_slBufTicks * tick
+        tpL     := nearestBsl(entL)
+        float rr = na(tpL) or entL <= slL ? na : (tpL - entL) / (entL - slL)
+        if not na(rr) and rr >= i_minRR and strategy.position_size == 0 and stS != 3
+            placeL := true
+        else
+            cRrFail += 1
+            stL := 0
+            obL := na
+
+// =============================================================================
+//  SHORT: bearish 15m OB
+// =============================================================================
+if stS == 0 and chartIs1m
+    OB t = firstTap(bearObs)
+    if not na(t)
+        stS    := 1
+        obS    := t
+        stSBar := bar_index
+        cTap   += 1
+
+if stS == 1
+    if obS.dead or obS.used or bar_index - stSBar > i_tapToMss
+        stS := 0
+        obS := na
+    else if ltfBrkDn and dispOk
+        mssShort := true
+        cMss     += 1
+        stS      := 2
+        stSBar   := bar_index
+
+if stS == 2
+    if obS.dead or obS.used or bar_index - stSBar > i_mssToFvg
+        stS := 0
+        obS := na
+    else if fvgDn1
+        fvgShort := true
+        cFvg     += 1
+        fvgSTop  := low[2]
+        fvgSBot  := high
+        fvgSCe   := (low[2] + high) / 2.0
+        entS     := fvgSCe
+        float stopRef = i_slBeyondSweep ? math.max(obS.top, obS.sweepPx) : obS.top
+        slS      := stopRef + i_slBufTicks * tick
+        tpS      := nearestSsl(entS)
+        float rr = na(tpS) or entS >= slS ? na : (entS - tpS) / (slS - entS)
+        if not na(rr) and rr >= i_minRR and strategy.position_size == 0 and stL != 3 and not placeL
+            placeS := true
+        else
+            cRrFail += 1
+            stS := 0
+            obS := na

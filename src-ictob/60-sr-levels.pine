@@ -1,0 +1,128 @@
+// =============================================================================
+//  60 - 1H / 4H SUPPORT & RESISTANCE (unbroken levels only)
+//
+//  Display only - these levels do not gate entries or set targets.
+//
+//  Resistance = confirmed swing HIGHS of the timeframe that price has not yet
+//               broken above.
+//  Support    = confirmed swing LOWS that price has not yet broken below.
+//
+//  Each side keeps a short memory of unbroken swings (SR_MEM). On every closed
+//  bar of the level's timeframe, any level that bar broke is removed - by
+//  CLOSE beyond it (default) or by WICK, per i_srBreak. Then any newly
+//  confirmed swing is added. The newest i_srCount survivors are drawn, so when
+//  a level breaks, the next older unbroken one moves up to replace it.
+//
+//  Breaks are judged on the level's OWN timeframe: a 1m spike through a 4H
+//  level does not break it; a 4H candle closing through it does.
+// =============================================================================
+
+const int SR_MEM = 20
+
+type SrSide
+    array<float> px
+    array<int>   t
+    array<line>  lns
+    array<label> lbs
+    bool   isRes
+    string name
+    int    w
+    string st
+
+newSrSide(bool isRes, string name, int w, string st) =>
+    SrSide.new(px = array.new<float>(), t = array.new<int>(), lns = array.new<line>(), lbs = array.new<label>(), isRes = isRes, name = name, w = w, st = st)
+
+// "60" -> "1H", "240" -> "4H", "D" -> "D"
+srTfName(string tf) =>
+    int s = timeframe.in_seconds(tf)
+    s >= 86400 ? tf : s >= 3600 ? str.tostring(s / 3600) + "H" : str.tostring(s / 60) + "m"
+
+// Remove every level the closed HTF bar broke. Returns true if any went.
+srBreak(SrSide s, float hi, float lo, float cl) =>
+    bool changed = false
+    if not na(s) and not na(cl)
+        int n = array.size(s.px)
+        if n > 0
+            float probe = s.isRes ? (i_srBreak == "Wick" ? hi : cl) : (i_srBreak == "Wick" ? lo : cl)
+            for k = n - 1 to 0
+                float p = array.get(s.px, k)
+                if (s.isRes and probe > p) or (not s.isRes and probe < p)
+                    array.remove(s.px, k)
+                    array.remove(s.t, k)
+                    changed := true
+    changed
+
+// Remember a newly confirmed swing (newest first).
+srPush(SrSide s, float p, int t) =>
+    if not na(s)
+        array.unshift(s.px, p)
+        array.unshift(s.t, t)
+        if array.size(s.px) > SR_MEM
+            array.pop(s.px)
+            array.pop(s.t)
+
+// Redraw a side: the newest i_srCount unbroken levels.
+srDraw(SrSide s) =>
+    if not na(s)
+        while array.size(s.lns) > 0
+            line.delete(array.pop(s.lns))
+        while array.size(s.lbs) > 0
+            label.delete(array.pop(s.lbs))
+        int n = math.min(i_srCount, array.size(s.px))
+        if n > 0
+            color c = s.isRes ? i_colRes : i_colSup
+            string tag = s.name + (s.isRes ? " R " : " S ")
+            for k = 0 to n - 1
+                float p = array.get(s.px, k)
+                array.push(s.lns, line.new(array.get(s.t, k), p, time, p, xloc = xloc.bar_time, extend = extend.right, color = c, width = s.w, style = s.st))
+                array.push(s.lbs, label.new(time, p, tag + str.tostring(p, format.mintick), xloc = xloc.bar_time, style = label.style_label_left, color = color.new(c, 100), textcolor = c, size = size.small))
+
+srToEdge(SrSide s) =>
+    if not na(s) and array.size(s.lbs) > 0
+        for k = 0 to array.size(s.lbs) - 1
+            label.set_x(array.get(s.lbs, k), time)
+
+// Timeframe A (default 1H): thinner, dashed. Timeframe B (default 4H): thicker, solid.
+var SrSide resA = newSrSide(true,  srTfName(i_srTf1), 1, line.style_dashed)
+var SrSide supA = newSrSide(false, srTfName(i_srTf1), 1, line.style_dashed)
+var SrSide resB = newSrSide(true,  srTfName(i_srTf2), 2, line.style_solid)
+var SrSide supB = newSrSide(false, srTfName(i_srTf2), 2, line.style_solid)
+
+// --- Per closed bar of timeframe A ---------------------------------------------
+// Break first, then add: a swing that just confirmed cannot have been broken by
+// the bars that confirmed it, but an older level can.
+if i_srShow and i_srOn1 and srANew
+    bool chR = srBreak(resA, srAH, srAL, srAC)
+    bool chS = srBreak(supA, srAH, srAL, srAC)
+    if not na(srAh) and not na(srAt)
+        srPush(resA, srAh, srAt)
+        chR := true
+    if not na(srAl) and not na(srAt)
+        srPush(supA, srAl, srAt)
+        chS := true
+    if chR
+        srDraw(resA)
+    if chS
+        srDraw(supA)
+
+// --- Per closed bar of timeframe B ---------------------------------------------
+if i_srShow and i_srOn2 and srBNew
+    bool chR = srBreak(resB, srBH, srBL, srBC)
+    bool chS = srBreak(supB, srBH, srBL, srBC)
+    if not na(srBh) and not na(srBt)
+        srPush(resB, srBh, srBt)
+        chR := true
+    if not na(srBl) and not na(srBt)
+        srPush(supB, srBl, srBt)
+        chS := true
+    if chR
+        srDraw(resB)
+    if chS
+        srDraw(supB)
+
+// Keep every label at the right edge of the chart.
+if barstate.islast
+    srToEdge(resA)
+    srToEdge(supA)
+    srToEdge(resB)
+    srToEdge(supB)

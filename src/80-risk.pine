@@ -1,0 +1,31 @@
+// =============================================================================
+//  80 - RISK
+// =============================================================================
+
+// Position size in OUNCES from a fixed fractional risk and the actual stop
+// distance. Computed in Pine and passed via qty= rather than using
+// strategy.percent_of_equity, which interacts badly with gold's contract sizing.
+qtyFor(float entryPx, float stopPx) =>
+    float dist    = math.abs(entryPx - stopPx)
+    float riskUsd = strategy.equity * (i_riskPct / 100.0)
+    // Guard the divide: a zero-width stop would otherwise size infinitely.
+    dist > 0 ? riskUsd / dist : 0.0
+
+// --- Trade-rate governors ----------------------------------------------------
+// These exist for TWO reasons, only one of which is about trading:
+//
+//  (a) Risk: gold whipsaws, and an unthrottled scalper will revenge-trade a
+//      chop regime until the day is gone.
+//  (b) SURVIVAL OF THE LIVE ALERT: TradingView STOPS an alert that fires more
+//      than 15 times in 3 minutes. Every entry is one order-fill event and
+//      every exit is another, so ~7 round trips in 3 minutes kills the alert -
+//      and TradingView does not document whether it auto-restarts, so a live
+//      bot can go silently dead mid-session.
+var int lastTradeBar = na
+bool cooldownOk = na(lastTradeBar) or (bar_index - lastTradeBar) >= i_cooldownBars
+bool dailyOk    = tradesToday < i_maxTradesDay
+
+// Belt and braces: the built-in emulator-enforced cap. Hand-rolled counters can
+// be defeated by a logic bug; this one cannot. Entry + exit is 2 fills, so the
+// order budget is roughly twice the entry budget.
+strategy.risk.max_intraday_filled_orders(i_maxTradesDay * 2)

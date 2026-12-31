@@ -1,0 +1,103 @@
+// =============================================================================
+//  97 - PERFORMANCE ATTRIBUTION
+// =============================================================================
+//  WHY THIS EXISTS
+//
+//  A profit factor of 0.998 across 378 trades does not mean "every trade is
+//  mediocre". It almost never does. It means a WINNING subset is being averaged
+//  with a LOSING subset until they cancel. The aggregate number hides that
+//  completely, and no amount of reading the source will reveal which is which -
+//  it depends entirely on the data.
+//
+//  So attribute it. Each row splits the SAME trades along one axis and reports
+//  net currency and hit rate per side. A row where the two halves differ sharply
+//  is worth more than any new entry concept, because removing a losing subset
+//  raises profit factor without touching the logic that works.
+//
+//  Read it as a hypothesis generator, not as permission to delete everything
+//  red: with ~190 round trips, a split into 10 buckets leaves ~19 trades each,
+//  which is thin. Treat a bucket as real only if the gap is large AND it
+//  survives on a second date range.
+//
+//  P&L per trade is taken as the EQUITY DELTA across the position, not from
+//  strategy.closedtrades.profit(). With partial exits one round trip produces
+//  two closed-trade records, so reading only the last one would silently drop
+//  the partial's contribution and every number here would be wrong.
+// =============================================================================
+
+// Bucket indices, paired so each row of the table is one axis.
+//  0/1 long / short          2/3 London / NY AM
+//  4/5 FVG / IFVG            6/7 swing sweep / Asian sweep
+//  8/9 low vol / high vol
+var array<int>   bTrades = array.new_int(10, 0)
+var array<int>   bWins   = array.new_int(10, 0)
+var array<float> bNet    = array.new_float(10, 0.0)
+
+// Context of the currently open trade, captured at fill.
+var float eqAtEntry = na
+var bool  tIsLong   = false
+var bool  tLondon   = false
+var bool  tNyAm     = false
+var bool  tIsIfvg   = false
+var bool  tIsAsia   = false
+var bool  tHiVol    = false
+
+bucketAdd(int idx, bool win, float p) =>
+    array.set(bTrades, idx, array.get(bTrades, idx) + 1)
+    array.set(bNet,    idx, array.get(bNet,    idx) + p)
+    if win
+        array.set(bWins, idx, array.get(bWins, idx) + 1)
+
+if justEntered
+    eqAtEntry := strategy.equity
+    tIsLong   := strategy.position_size > 0
+    tLondon   := inLondonKz
+    tNyAm     := inNyAmKz
+    tIsIfvg   := pendingIsIfvg
+    tIsAsia   := pendingIsAsia
+    tHiVol    := hiVol
+
+// posClosed is defined in 96-diagnostics.pine and fires once per round trip.
+if posClosed and not na(eqAtEntry)
+    float pnl = strategy.equity - eqAtEntry
+    bool  won = pnl > 0
+    bucketAdd(tIsLong ? 0 : 1, won, pnl)
+    if tLondon
+        bucketAdd(2, won, pnl)
+    if tNyAm
+        bucketAdd(3, won, pnl)
+    bucketAdd(tIsIfvg ? 5 : 4, won, pnl)
+    bucketAdd(tIsAsia ? 7 : 6, won, pnl)
+    bucketAdd(tHiVol ? 9 : 8, won, pnl)
+    eqAtEntry := na
+
+// --- Render -------------------------------------------------------------------
+var table att = table.new(position.bottom_left, 5, 7, border_width = 1,
+     frame_color = color.gray, frame_width = 1)
+
+attCell(int row, int col, string txt, color c) =>
+    table.cell(att, col, row, txt, text_color = c, text_size = size.tiny, text_halign = text.align_left)
+
+attRow(int row, string label, int iA, string nameA, int iB, string nameB) =>
+    int   tA = array.get(bTrades, iA)
+    int   tB = array.get(bTrades, iB)
+    float nA = array.get(bNet, iA)
+    float nB = array.get(bNet, iB)
+    attCell(row, 0, label, color.gray)
+    attCell(row, 1, nameA + " " + str.tostring(tA), color.gray)
+    attCell(row, 2, str.tostring(nA, "#.##"), nA > 0 ? color.green : color.red)
+    attCell(row, 3, nameB + " " + str.tostring(tB), color.gray)
+    attCell(row, 4, str.tostring(nB, "#.##"), nB > 0 ? color.green : color.red)
+
+if i_showFunnel and barstate.islast
+    attCell(0, 0, "ATTRIBUTION", color.white)
+    attCell(0, 1, "bucket A", color.white)
+    attCell(0, 2, "net $", color.white)
+    attCell(0, 3, "bucket B", color.white)
+    attCell(0, 4, "net $", color.white)
+    attRow(1, "direction", 0, "long",  1, "short")
+    attRow(2, "session",   2, "LDN",   3, "NY")
+    attRow(3, "zone",      4, "FVG",   5, "IFVG")
+    attRow(4, "sweep",     6, "swing", 7, "asian")
+    attRow(5, "vol regime",8, "low",   9, "high")
+    attCell(6, 0, "split thin - confirm on a 2nd range", color.gray)

@@ -1,0 +1,63 @@
+// =============================================================================
+//  30 - SESSIONS
+//  time(timeframe, session, timezone) returns the bar's timestamp when the bar
+//  falls inside the session and na otherwise. Passing the timezone explicitly
+//  is what makes DST correct - the alternative (hardcoded UTC offsets) breaks
+//  at every US transition and stays broken through the weeks when US and UK
+//  DST are out of step.
+// =============================================================================
+
+bool inLondonKz = not na(time(timeframe.period, i_londonKZ, "America/New_York"))
+bool inNyAmKz   = not na(time(timeframe.period, i_nyAmKZ,   "America/New_York"))
+bool inAsia     = not na(time(timeframe.period, i_asiaRange, "America/New_York"))
+bool inBreak    = not na(time(timeframe.period, i_breakWindow, "America/New_York"))
+
+// --- Gold trading week, for 24/7 proxies -------------------------------------
+// Gold runs Sunday 18:05 ET -> Friday 16:59 ET (OANDA's published XAU/USD hours).
+// PAXGUSDT never closes, so when using it as a research proxy we clip to that
+// window; otherwise weekend crypto bars enter a sample meant to describe XAUUSD.
+int nyDow  = dayofweek(time, "America/New_York")
+int nyHour = hour(time, "America/New_York")
+int nyMin  = minute(time, "America/New_York")
+int nyMins = nyHour * 60 + nyMin
+
+bool goldClosed = nyDow == dayofweek.saturday
+     or (nyDow == dayofweek.friday and nyMins >= 17 * 60)
+     or (nyDow == dayofweek.sunday and nyMins < 18 * 60 + 5)
+
+// Operands are all plain bools/ints computed above, so lazy and/or is harmless here.
+bool kzOk = not i_useKillzones or (i_useLondonKZ and inLondonKz) or (i_useNyAmKZ and inNyAmKz)
+bool breakOk = not i_avoidBreak or not inBreak
+bool weekOk  = not i_mimicGoldHours or not goldClosed
+
+// --- Asian range extremes ----------------------------------------------------
+// These are the liquidity pools the London and New York sessions most often
+// run. Tracked as running high/low across the window, reset on the first bar
+// of each new window.
+var float asiaHi = na
+var float asiaLo = na
+var float asiaHiFinal = na
+var float asiaLoFinal = na
+
+bool asiaOpen  = inAsia and not inAsia[1]
+bool asiaClose = not inAsia and inAsia[1]
+
+if asiaOpen
+    asiaHi := high
+    asiaLo := low
+else if inAsia
+    asiaHi := math.max(nz(asiaHi, high), high)
+    asiaLo := math.min(nz(asiaLo, low),  low)
+
+// Freeze the completed range so the session's levels stay stable for the day.
+if asiaClose
+    asiaHiFinal := asiaHi
+    asiaLoFinal := asiaLo
+
+// --- Daily trade counter -----------------------------------------------------
+// Reset on the session date change rather than on UTC midnight, because gold's
+// trading day rolls at the New York break, not at 00:00 UTC.
+var int tradesToday = 0
+bool newDay = ta.change(time("D")) != 0
+if newDay
+    tradesToday := 0

@@ -1,0 +1,89 @@
+// =============================================================================
+//  50 - ORDERS
+//
+//  Entry   limit at the 1m FVG 50% line
+//  Stop    beyond the far edge of the 15m OB (and the sweep wick, if enabled)
+//          plus a tick buffer
+//  Target  nearest unswept 15m liquidity on the other side (BSL for longs,
+//          SSL for shorts, PDH/PDL included). Setups below i_minRR were already
+//          dropped in 40-ltf1m.
+//
+//  One setup per OB: the OB is consumed when its order is placed, so a single
+//  zone cannot feed a string of re-entries. strategy.exit() takes stop= and
+//  limit= only - a throwaway profit=/loss= alongside them exits instantly in v6.
+// =============================================================================
+
+// Position size in units from fixed-fractional risk and the real stop distance.
+qtyFor(float entryPx, float stopPx) =>
+    float dist    = math.abs(entryPx - stopPx) * syminfo.pointvalue
+    float riskUsd = strategy.equity * (i_riskPct / 100.0)
+    dist > 0 ? riskUsd / dist : 0.0
+
+var int closedAtL = 0
+var int closedAtS = 0
+var bool filledL = false
+var bool filledS = false
+
+// --- Place -------------------------------------------------------------------
+if placeL
+    float q = qtyFor(entL, slL)
+    if q > 0
+        strategy.entry("L", strategy.long, qty = q, limit = entL, comment = "OB#" + str.tostring(obL.id) + " L")
+        strategy.exit("L-x", from_entry = "L", stop = slL, limit = tpL, comment_loss = "SL", comment_profit = "TP")
+        cOrders   += 1
+        stL       := 3
+        stLBar    := bar_index
+        closedAtL := strategy.closedtrades
+        filledL   := false
+        obL.used  := true
+        dropOb(bullObs, obL.id, time)
+    else
+        stL := 0
+        obL := na
+
+if placeS
+    float q = qtyFor(entS, slS)
+    if q > 0
+        strategy.entry("S", strategy.short, qty = q, limit = entS, comment = "OB#" + str.tostring(obS.id) + " S")
+        strategy.exit("S-x", from_entry = "S", stop = slS, limit = tpS, comment_loss = "SL", comment_profit = "TP")
+        cOrders   += 1
+        stS       := 3
+        stSBar    := bar_index
+        closedAtS := strategy.closedtrades
+        filledS   := false
+        obS.used  := true
+        dropOb(bearObs, obS.id, time)
+    else
+        stS := 0
+        obS := na
+
+// --- Manage: fill, finish, or cancel -----------------------------------------
+// A trade can fill and exit inside one bar, leaving position_size at 0 at the
+// close; closedtrades still moves, so both are checked.
+if stL == 3 and not placeL
+    bool doneL = strategy.closedtrades > closedAtL
+    if not filledL and (strategy.position_size > 0 or doneL)
+        filledL := true
+        cFills  += 1
+    if filledL
+        if strategy.position_size <= 0 and doneL
+            stL := 0
+            obL := na
+    else if bar_index - stLBar >= i_cancelBars or close < fvgLBot
+        strategy.cancel("L")
+        stL := 0
+        obL := na
+
+if stS == 3 and not placeS
+    bool doneS = strategy.closedtrades > closedAtS
+    if not filledS and (strategy.position_size < 0 or doneS)
+        filledS := true
+        cFills  += 1
+    if filledS
+        if strategy.position_size >= 0 and doneS
+            stS := 0
+            obS := na
+    else if bar_index - stSBar >= i_cancelBars or close > fvgSTop
+        strategy.cancel("S")
+        stS := 0
+        obS := na

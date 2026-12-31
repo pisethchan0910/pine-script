@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node -)",
+      "Bash(node --check tools/backtest/engine.mjs)",
+      "Bash(node tools/backtest/selftest.mjs)",
+      "Bash(node -e ' *)"
+    ]
+  }
+}

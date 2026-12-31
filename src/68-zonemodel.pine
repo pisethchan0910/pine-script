@@ -1,0 +1,241 @@
+// =============================================================================
+//  68 - FRESH HIGHER-TIMEFRAME ZONES  (order blocks, FVGs, inverse FVGs)
+// =============================================================================
+//  Zones are tracked as OBJECTS in one registry rather than as a handful of
+//  scalar vars, because "only fresh" is a per-zone property that the earlier
+//  approach could not express - keeping just the most recent FVG in a var has no
+//  room for a touched flag. That design also produced a real bug: the scalars
+//  were never cleared, so a dead level stayed readable and got traded.
+//
+//  FRESH means UNTOUCHED. A zone is consumed the first time price trades into
+//  it. This is the whole premise of the model: the reaction that matters is the
+//  FIRST test of a level, and a zone price has already worked through is not the
+//  same object even though it still plots on the chart.
+//
+//  DEFINITIONS, stated because the community disagrees:
+//    order block  = the last opposing HTF candle before a candle that CLOSES
+//                   beyond its extreme. Zone = that candle full high-low range.
+//    FVG          = 3-bar imbalance; the untraded band between bar 3 extreme and
+//                   bar 1 opposite extreme, with bar 2 as the displacement.
+//    inverse FVG  = an FVG price has CLOSED through, flipping polarity.
+// =============================================================================
+
+type Zone
+    float top
+    float bot
+    int   born
+    bool  bull
+    bool  fresh
+    int   kind      // 0 = order block, 1 = FVG, 2 = inverse FVG
+    int   tfm       // source timeframe in minutes
+    box   bx
+
+var array<Zone> zones = array.new<Zone>()
+
+// --- Registration -------------------------------------------------------------
+// One place where zones are born, so the size floor, the cap and the drawing all
+// stay consistent no matter which timeframe or pattern produced the zone.
+addZone(float top, float bot, bool bull, int kind, int tfm) =>
+    float height = top - bot
+    if height > 0 and height >= atr14 * i_zoneMinAtr
+        color c = bull ? color.teal : color.maroon
+        box bx = na
+        if i_showZones
+            bx := box.new(bar_index, top, bar_index + 1, bot,
+                 border_color = color.new(c, 20), bgcolor = color.new(c, 90),
+                 border_width = 1)
+        array.push(zones, Zone.new(top, bot, bar_index, bull, true, kind, tfm, bx))
+        // Cap from the OLD end so the newest zones always survive.
+        if array.size(zones) > i_maxZones
+            Zone dead = array.shift(zones)
+            if not na(dead.bx)
+                box.delete(dead.bx)
+
+// --- Detection on a confirmed higher-timeframe bar ----------------------------
+// Takes the three most recently CLOSED HTF candles, and runs only on an HTF
+// rollover - otherwise the same candle triplet would re-register its zone on
+// every chart bar inside that HTF candle.
+scanTf(bool isNew, float o1, float h1, float l1, float c1, float o2, float h2, float l2, float c2, float h3, float l3, int tfm, bool wantOb, bool wantFvg) =>
+    if isNew and not na(c2) and not na(h3)
+        if wantOb
+            // Bullish: bar 2 bearish, bar 1 bullish and CLOSING above bar 2 high.
+            // A close beyond the extreme is the displacement test - unambiguous,
+            // and unlike an ATR multiple it adds no parameter to fit.
+            if c2 < o2 and c1 > o1 and c1 > h2
+                addZone(h2, l2, true, 0, tfm)
+            if c2 > o2 and c1 < o1 and c1 < l2
+                addZone(h2, l2, false, 0, tfm)
+        if wantFvg
+            // Bars are (3, 2, 1) oldest to newest. A bullish gap is bar 1 low
+            // sitting above bar 3 high, with bar 2 as the displacement between.
+            if l1 > h3 and c2 > o2
+                addZone(l1, h3, true, 1, tfm)
+            if l3 > h1 and c2 < o2
+                addZone(l3, h1, false, 1, tfm)
+
+scanTf(obA_new, obA_o1, obA_h1, obA_l1, obA_c1, obA_o2, obA_h2, obA_l2, obA_c2, obA_h3, obA_l3, 60, true,  true)
+scanTf(obB_new, obB_o1, obB_h1, obB_l1, obB_c1, obB_o2, obB_h2, obB_l2, obB_c2, obB_h3, obB_l3, 30, true,  false)
+scanTf(fvA_new, fvA_o1, fvA_h1, fvA_l1, fvA_c1, fvA_o2, fvA_h2, fvA_l2, fvA_c2, fvA_h3, fvA_l3, 15, false, true)
+
+// --- Maintenance: freshness, polarity flip, expiry -----------------------------
+// Iterated BACKWARDS so removing an element cannot skip the next one.
+var int freshBull = 0
+var int freshBear = 0
+freshBull := 0
+freshBear := 0
+
+// Per-bar touch state. Declared with var so the fields persist across the
+// intrabar recalculations of a realtime bar, then reset at the top of each bar.
+var bool  touchFired = false
+var bool  touchBull  = false
+var float touchTop   = na
+var float touchBot   = na
+var int   touchTf    = 0
+var int   touchKind  = 0
+touchFired := false
+
+if array.size(zones) > 0
+    for i = array.size(zones) - 1 to 0
+        Zone z = array.get(zones, i)
+        bool inside = high >= z.bot and low <= z.top
+
+        // A CLOSE beyond the far side flips an FVG into an inverse FVG - the
+        // level is rejected, so it changes sides rather than simply dying.
+        bool flipped = false
+        if z.kind == 1
+            if z.bull and close < z.bot
+                z.bull  := false
+                z.kind  := 2
+                z.fresh := true
+                flipped := true
+            else if not z.bull and close > z.top
+                z.bull  := true
+                z.kind  := 2
+                z.fresh := true
+                flipped := true
+
+        // First touch consumes the zone. Checked AFTER the flip so a newly
+        // inverted zone is not instantly consumed by the bar that created it.
+        if inside and not flipped and z.fresh
+            z.fresh := false
+            // Stash the touch rather than alerting here: the reversal score is
+            // computed further down and is the whole point of the message.
+            // Only the FIRST fresh zone touched on a bar is reported - firing per
+            // zone would blow through the 15-alerts-per-3-minutes ceiling the
+            // moment price entered a cluster of overlapping levels.
+            if not touchFired
+                touchFired  := true
+                touchBull   := z.bull
+                touchTop    := z.top
+                touchBot    := z.bot
+                touchTf     := z.tfm
+                touchKind   := z.kind
+
+        if bar_index - z.born > i_zoneTtl
+            if not na(z.bx)
+                box.delete(z.bx)
+            array.remove(zones, i)
+        else
+            if not na(z.bx)
+                box.set_right(z.bx, bar_index + 1)
+                // Spent zones fade rather than vanish, so the chart still shows
+                // which levels have already been worked through.
+                color cc = z.bull ? color.teal : color.maroon
+                box.set_bgcolor(z.bx, color.new(cc, z.fresh ? 90 : 97))
+                box.set_border_color(z.bx, color.new(cc, z.fresh ? 20 : 70))
+            if z.fresh
+                if z.bull
+                    freshBull += 1
+                else
+                    freshBear += 1
+
+// --- Which fresh zone is price testing right now? -----------------------------
+// The NEAREST qualifying zone wins - when price sits inside two, the tighter one
+// gives the better stop and is the level actually being defended.
+float testBullTop = na
+float testBullBot = na
+float testBearTop = na
+float testBearBot = na
+
+if array.size(zones) > 0
+    for i = 0 to array.size(zones) - 1
+        Zone z = array.get(zones, i)
+        bool usable = z.fresh or not i_freshOnly
+        bool inside = low <= z.top and high >= z.bot
+        if usable and inside
+            if z.bull
+                if na(testBullBot) or (z.top - z.bot) < (testBullTop - testBullBot)
+                    testBullTop := z.top
+                    testBullBot := z.bot
+            else
+                if na(testBearBot) or (z.top - z.bot) < (testBearTop - testBearBot)
+                    testBearTop := z.top
+                    testBearBot := z.bot
+
+bool atBullZone = not na(testBullBot)
+bool atBearZone = not na(testBearBot)
+
+// =============================================================================
+//  BREAK OR REVERSE
+//
+//  Price reaching a zone is not a trade. Price reaching a zone EXHAUSTED is.
+//  Four independent votes, each answering "will this level hold?":
+//
+//    1. RSI at its extreme AND turning back   - the sellers/buyers are spent
+//    2. Stochastic extreme AND %K crossing %D - the turn has actually begun
+//    3. Price on the correct side of the slow EMA - with the larger trend
+//    4. Fast EMA on the correct side of the mid EMA - near-term momentum agrees
+//
+//  The inverse reading is the useful half: oversold and STILL FALLING into a
+//  demand zone is the signature of a level about to break, and that is a trade
+//  to skip rather than to fade. Scored rather than hard-ANDed so the strictness
+//  is one tunable number - sweep i_minRevScore before trusting any value of it.
+// =============================================================================
+bool rsiTurnUp   = rsiV < i_rsiOs and rsiV > rsiV[1]
+bool rsiTurnDn   = rsiV > i_rsiOb and rsiV < rsiV[1]
+bool stochTurnUp = stochK < i_stochOs and stochK > stochD
+bool stochTurnDn = stochK > i_stochOb and stochK < stochD
+
+int revScoreLong  = (rsiTurnUp ? 1 : 0) + (stochTurnUp ? 1 : 0) + (close > emaSlow ? 1 : 0) + (emaFast > emaMid ? 1 : 0)
+int revScoreShort = (rsiTurnDn ? 1 : 0) + (stochTurnDn ? 1 : 0) + (close < emaSlow ? 1 : 0) + (emaFast < emaMid ? 1 : 0)
+
+bool zoneLongSignal  = atBullZone and revScoreLong  >= i_minRevScore
+bool zoneShortSignal = atBearZone and revScoreShort >= i_minRevScore
+
+
+// =============================================================================
+//  ZONE TOUCH ALERT
+//
+//  Fires the first time price enters a zone that was still fresh, carrying the
+//  break-or-reverse read with it - a touch on its own tells you nothing about
+//  whether to act, which is the entire premise of this model.
+//
+//  alert() rather than alertcondition() because alertcondition cannot take a
+//  series string, so the message could not include the live numbers. When
+//  creating the alert in TradingView, pick this strategy and choose
+//  "alert() function calls" - NOT "order fill events", which is a different
+//  trigger and will never fire this.
+//
+//  freq_once_per_bar caps it at one per bar. TradingView STOPS an alert that
+//  exceeds 15 triggers in 3 minutes, and overlapping zones can be entered
+//  several times inside a single candle.
+// =============================================================================
+bool alertKindOk = i_alertZoneKinds == "all zones" or touchKind == 0
+string touchKindName = touchKind == 0 ? "ORDER BLOCK" : touchKind == 1 ? "FVG" : "INVERSE FVG"
+int touchScore = touchBull ? revScoreLong : revScoreShort
+
+string touchMsg = ""
+if touchFired
+    touchMsg := touchKindName + " TOUCH"
+    touchMsg := touchMsg + " | " + (touchBull ? "demand (long bias)" : "supply (short bias)")
+    touchMsg := touchMsg + " | " + syminfo.ticker + " " + timeframe.period
+    touchMsg := touchMsg + " | zone " + str.tostring(touchBot, format.mintick) + " - " + str.tostring(touchTop, format.mintick)
+    touchMsg := touchMsg + " (" + str.tostring(touchTf) + "m)"
+    touchMsg := touchMsg + " | price " + str.tostring(close, format.mintick)
+    touchMsg := touchMsg + " | reversal score " + str.tostring(touchScore) + "/4"
+    // The actionable half: a low score at a zone is the signature of a level
+    // about to break, which is a reason to stand aside rather than to fade it.
+    touchMsg := touchMsg + (touchScore >= i_minRevScore ? " -> REVERSAL likely" : " -> BREAK likely, stand aside")
+
+if i_alertZoneTouch and touchFired and alertKindOk
+    alert(touchMsg, alert.freq_once_per_bar)

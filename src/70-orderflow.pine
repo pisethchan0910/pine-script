@@ -1,0 +1,81 @@
+// =============================================================================
+//  70 - ORDER FLOW PROXY  (OFF BY DEFAULT - READ THIS BEFORE ENABLING)
+// =============================================================================
+//  You asked for order flow. Here is the honest position, because it changes
+//  what is possible rather than merely how hard it is:
+//
+//  1. SPOT XAUUSD HAS NO REAL TRADED VOLUME ON TRADINGVIEW.
+//     Per TradingView's own volume support page: FOREX.COM forex and CFDs carry
+//     no volume at all, and TVC: CFDs have no calculated volume. Where a forex
+//     feed does report "volume" (OANDA, Capital.com) it is the broker's TICK
+//     COUNT - how many times the price updated - not contracts or ounces
+//     transacted. Gold is OTC; there is no central tape to aggregate.
+//
+//  2. request.footprint() CANNOT RESCUE THIS ON A SPOT CHART.
+//     It takes no symbol argument - it operates on the chart's own dataset - so
+//     GC1! footprint can never be imported onto an XAUUSD chart. It is also
+//     Premium/Ultimate only, limited to one unique call per script, and
+//     TradingView documents the footprint study as "repainting by design"
+//     because historical rows are reconstructed from escalating intrabar
+//     intervals (1 tick -> 1 second -> 1 minute -> 60 minutes) as finer history
+//     runs out. That is worse than returning na: it yields a backtest that
+//     looks clean and cannot be reproduced live.
+//
+//  3. REAL GOLD ORDER FLOW LIVES ON COMEX FUTURES (GC1! / MGC1!), and using it
+//     means charting the futures contract, not the CFD. Real-time CME data is a
+//     separate paid add-on that is not bundled with any TradingView tier - and
+//     TradingView generally classifies an individual employed by a bank as a
+//     Securities Professional, which prices that add-on at roughly $548/month
+//     rather than $7. Check your subscriber status before assuming otherwise.
+//
+//  WHAT THIS FILE ACTUALLY PROVIDES is a tick-count delta PROXY: intrabars are
+//  classified bullish/bearish by their own close-vs-open and weighted by tick
+//  count. It measures "which direction did price update in more actively",
+//  which correlates with pressure but is NOT delta in the order-flow sense.
+//  It cannot see resting liquidity, absorption, or the bid/ask split.
+//
+//  Treat any edge this filter appears to add as unproven until tested against
+//  the same strategy with the filter off.
+// =============================================================================
+
+var float ofDelta = 0.0
+var int   ofBars  = 0
+bool ofBull = true
+bool ofBear = true
+
+// Requested but impossible: the operator enabled the filter on a feed with no
+// traded volume (i.e. any gold CFD). The filter stays PERMISSIVE rather than
+// blocking every trade, but this flag surfaces in the diagnostics table so the
+// misconfiguration is visible instead of silently doing nothing.
+bool ofUnavailable = i_useOfFilter and not hasVolume
+
+// Both operands are plain bools, so lazy evaluation is harmless - and it is what
+// keeps the intrabar quota unspent when the filter is off or unusable.
+if i_useOfFilter and hasVolume
+    // v6 allows request.* inside conditional blocks (dynamic requests are the
+    // default), so the intrabar quota is only consumed when the filter is on.
+    // Quota reality: 100,000 intrabars on Premium. Pulling 1-second intrabars
+    // into a 1m chart is 60 per bar, which covers only ~1,666 chart bars -
+    // about 1.2 trading days. The quota, not the chart bar limit, is the real
+    // ceiling on any LTF-derived study.
+    array<float> ltfO = request.security_lower_tf(syminfo.tickerid, i_ofLtf, open)
+    array<float> ltfC = request.security_lower_tf(syminfo.tickerid, i_ofLtf, close)
+    array<float> ltfV = request.security_lower_tf(syminfo.tickerid, i_ofLtf, volume)
+
+    // The same RE10052 exposure as any request.* collection: treat an absent
+    // array as zero intrabars rather than assuming an empty one comes back.
+    float d = 0.0
+    int n = na(ltfC) ? 0 : array.size(ltfC)
+    if n > 0 and not na(ltfO) and not na(ltfV) and array.size(ltfO) == n and array.size(ltfV) == n
+        for i = 0 to n - 1
+            float o = array.get(ltfO, i)
+            float c = array.get(ltfC, i)
+            float v = nz(array.get(ltfV, i), 0.0)
+            if c > o
+                d += v
+            else if c < o
+                d -= v
+    ofDelta := d
+    ofBars  := n
+    ofBull  := d > 0
+    ofBear  := d < 0

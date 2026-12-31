@@ -1,0 +1,90 @@
+//@version=6
+// =============================================================================
+//  FIXTURE - intentionally broken. Not part of the strategy.
+//  Every line below trips exactly one lint rule. Used to prove the linter
+//  actually fires: `npm run lint:selftest`.
+//
+//  Note that prose in comments mentioning varip, transp= or when= must NOT be
+//  flagged - the masking pass is what makes that true, and this file doubles as
+//  the regression test for it.
+// =============================================================================
+strategy("Traps", overlay = true)
+
+// R2: ta.* on the right of an `and` - lazy evaluation starves ta.rsi
+longOk = close > open and ta.rsi(close, 14) > 50
+
+// R2 again, via a ternary
+val = close > open ? ta.ema(close, 20) : 0.0
+
+// R3: when= was removed in v6
+strategy.entry("L", strategy.long, when = longOk)
+
+// R4: profit=0 alongside limit= exits instantly in v6
+strategy.exit("X", from_entry = "L", profit = 0, limit = 100.0)
+
+// R5: lookahead_on with no [1] offset leaks the future
+htf = request.security(syminfo.tickerid, "60", close, lookahead = barmerge.lookahead_on)
+
+// R6: non-backtestable constructs
+varip int ticks = 0
+t = timenow
+
+// R7: transp= was removed
+plot(close, color = color.red, transp = 40)
+
+// R8: bool cannot be na in v6
+bool flagged = na
+
+// R12: draws boxes without declaring a budget or ever deleting them
+if longOk
+    box.new(bar_index, high, bar_index + 1, low)
+
+// R14: an unresolved build placeholder would reach TradingView as a syntax error
+plot(close, linewidth = {{LINEWIDTH}})
+
+// R15: the closing 'c' dedents back to the function-body indent while the
+// previous line's trailing "+" is still waiting for an operand. This is the
+// real CE10156 that TradingView rejected on the first paste.
+badJson(x) =>
+    'a' +
+      'b' +
+    'c'
+
+// R17: function declared inside an indented block - Pine requires global scope
+if longOk
+    helper(int a) =>
+        a * 2
+
+// R18: references a counter that was never declared. This is the real CE10272
+// that TradingView rejected - a funnel row added without its var declaration.
+plot(cL9undeclared)
+
+// R19: a function writing to a global. This is the real CE10088 - "Cannot
+// modify global variable in function" - that TradingView rejected. Mentioning
+// `someGlobal := 1` inside a comment like this must NOT fire.
+var bool someGlobal = false
+setFlag(int n) =>
+    someGlobal := n > 0
+    n
+
+// R20: a collection from request.* is NA, not empty, until that context has
+// produced a bar, so array.size on it is RE10052. The mention of na(gapList)
+// in this comment must NOT count as a guard - a comment is not code.
+array<float> gapList = request.security_lower_tf(syminfo.tickerid, "1", close)
+plot(array.size(gapList))
+
+// R21: Pine has no hoisting. Using a global ABOVE the line that declares it is
+// an Undeclared identifier error even though the name plainly exists in the
+// file - which is what makes R18 blind to it.
+plot(laterVar)
+laterVar = close * 2
+
+// R21 must NOT fire on a loop counter. A global-scope `for k` does not make k a
+// global, so the k inside the helper below is not a forward reference.
+sumTo(int n) =>
+    float acc = 0.0
+    for k = 0 to n
+        acc += k
+    acc
+for k = 0 to 2
+    sumTo(k)

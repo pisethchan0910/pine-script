@@ -1,0 +1,37 @@
+// =============================================================================
+//  95 - SIGNAL FUNNEL + ALERTS
+//
+//  Each row counts how many events survived that stage. The row where the
+//  number collapses is the filter to look at - change ONE input, re-run,
+//  compare. Orders vs fills is the limit-order fill rate.
+// =============================================================================
+
+var table fun = table.new(position.bottom_right, 2, 13, border_width = 1, frame_color = color.gray, frame_width = 1)
+
+funRow(int r, string k, string v, color c) =>
+    table.cell(fun, 0, r, k, text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, r, v, text_color = c, text_size = size.tiny, text_halign = text.align_right)
+
+if i_showTable and barstate.islast
+    bool hasVol = array.size(hVs) > 0 and array.max(hVs) > 0
+    funRow(0, "1m entry", chartIs1m ? "ON (1m chart)" : "OFF - " + timeframe.period + " chart, context only", chartIs1m ? color.white : color.orange)
+    funRow(1, "15m volume", hasVol ? "tick volume" : "vol n/a", hasVol ? color.white : color.orange)
+    funRow(2, "15m sweeps", str.tostring(cSweep), color.white)
+    funRow(3, "OB candidates", str.tostring(cCand), color.white)
+    funRow(4, "OB valid (BOS)", str.tostring(cValid), color.white)
+    funRow(5, "OB too big", str.tostring(cTooBig), color.gray)
+    funRow(6, "1m OB taps", str.tostring(cTap), color.white)
+    funRow(7, "1m MSS", str.tostring(cMss), color.white)
+    funRow(8, "1m FVG", str.tostring(cFvg), color.white)
+    funRow(9, "R:R fail / busy", str.tostring(cRrFail), color.gray)
+    funRow(10, "orders placed", str.tostring(cOrders), color.white)
+    funRow(11, "orders filled", str.tostring(cFills), color.white)
+    funRow(12, "active OBs", str.tostring(array.size(bullObs)) + " bull / " + str.tostring(array.size(bearObs)) + " bear", color.white)
+
+// --- Alerts --------------------------------------------------------------------
+alertcondition(newBullOb, "15m bullish OB validated", "15m bullish OB: sweep + BOS confirmed")
+alertcondition(newBearOb, "15m bearish OB validated", "15m bearish OB: sweep + BOS confirmed")
+alertcondition(mssLong,   "1m MSS long",              "1m bullish MSS inside a 15m OB")
+alertcondition(mssShort,  "1m MSS short",             "1m bearish MSS inside a 15m OB")
+alertcondition(placeL,    "Long limit placed",        "Long limit at 1m FVG 50%")
+alertcondition(placeS,    "Short limit placed",       "Short limit at 1m FVG 50%")

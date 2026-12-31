@@ -1,0 +1,46 @@
+// =============================================================================
+//  20 - CONTEXT: every ta.* and request.* call, at global scope
+//
+//  v6 evaluates and/or lazily, and ta.* functions keep per-bar internal state,
+//  so a ta.* call that is skipped on some bars silently corrupts itself. Every
+//  one lives here, assigned to a variable, and later modules only read them.
+// =============================================================================
+
+float tick = syminfo.mintick
+
+// --- The last CONFIRMED 15m bar, as plain numbers ------------------------------
+// [1] with lookahead_on is the non-repainting idiom: it returns the last closed
+// higher-timeframe bar, never the one still forming. Only scalars cross the
+// timeframe boundary - returning arrays from request.security copies them per
+// chart bar and blew TradingView's memory limit in the zone highlighter.
+[hO, hH, hL, hC, hV, hT, hA] = request.security(syminfo.tickerid, i_htf, [open[1], high[1], low[1], close[1], volume[1], time[1], ta.atr(14)[1]], lookahead = barmerge.lookahead_on)
+
+// A new confirmed 15m bar has arrived when its timestamp changes.
+bool newHtfBar = not na(hT) and (na(hT[1]) or hT != hT[1])
+
+// --- Previous day high / low ---------------------------------------------------
+// pdT0 / pdT1 are the previous day's open and close times: the open anchors
+// the line's left end, the CLOSE names the day. A gold daily bar opens at 17:00
+// New York the evening BEFORE its trading day, so naming by the open would
+// call Monday's session "Sun".
+[pdH, pdL, pdT0, pdT1] = request.security(syminfo.tickerid, "D", [high[1], low[1], time[1], time_close[1]], lookahead = barmerge.lookahead_on)
+
+// --- 1H / 4H swing levels (support & resistance) -------------------------------
+// Pivots are computed INSIDE the higher timeframe so they are that timeframe's
+// swings, not the chart's. [1] + lookahead_on = last confirmed HTF bar only.
+// srXt is the pivot bar's own time (pivot sits i_srPiv bars before the bar
+// that confirms it); srXb identifies the HTF bar, to detect a new one.
+// srXH / srXL / srXC are that closed HTF bar's high, low and close - what
+// decides whether an existing level has been broken.
+[srAh, srAl, srAt, srAb, srAH, srAL, srAC] = request.security(syminfo.tickerid, i_srTf1, [ta.pivothigh(high, i_srPiv, i_srPiv)[1], ta.pivotlow(low, i_srPiv, i_srPiv)[1], time[i_srPiv + 1], time[1], high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+[srBh, srBl, srBt, srBb, srBH, srBL, srBC] = request.security(syminfo.tickerid, i_srTf2, [ta.pivothigh(high, i_srPiv, i_srPiv)[1], ta.pivotlow(low, i_srPiv, i_srPiv)[1], time[i_srPiv + 1], time[1], high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+bool srANew = not na(srAb) and (na(srAb[1]) or srAb != srAb[1])
+bool srBNew = not na(srBb) and (na(srBb[1]) or srBb != srBb[1])
+
+// --- 1m (chart) series ---------------------------------------------------------
+float ltfPivHi = ta.pivothigh(high, i_ltfPiv, i_ltfPiv)
+float ltfPivLo = ta.pivotlow(low, i_ltfPiv, i_ltfPiv)
+float atr1     = ta.atr(14)
+float body1    = math.abs(close - open)
+
+bool chartIs1m = timeframe.isminutes and timeframe.multiplier == 1

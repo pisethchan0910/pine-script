@@ -1,0 +1,74 @@
+// =============================================================================
+//  95 - VISUALS
+//
+//  Drawing objects are RECYCLED, never accumulated. The hard ceiling is 500
+//  boxes / lines / labels per script and this strategy declares 200 of each; on
+//  a 1m gold chart an ICT script that appends without deleting hits that within
+//  a single session and then silently stops drawing.
+// =============================================================================
+
+// --- Killzone shading --------------------------------------------------------
+bgcolor(i_showKz and inLondonKz ? color.new(color.blue,   92) : na, title = "London KZ")
+bgcolor(i_showKz and inNyAmKz   ? color.new(color.orange, 92) : na, title = "NY AM KZ")
+bgcolor(i_showKz and inBreak    ? color.new(color.gray,   90) : na, title = "Daily break")
+
+// --- Structure ---------------------------------------------------------------
+plot(i_showStruct ? lastSwingHi : na, "Swing high", color = color.new(color.red,   40), style = plot.style_stepline)
+plot(i_showStruct ? lastSwingLo : na, "Swing low",  color = color.new(color.green, 40), style = plot.style_stepline)
+// The DEALING RANGE equilibrium is what actually gates entries (see
+// 55-dealingrange.pine) - a long entry must rest below dlEq. The old swing-range
+// equilibrium is not plotted because it was never the right level to look at.
+plot(i_showStruct ? dlEq : na, "Long dealing eq",  color = color.new(color.teal,   30), style = plot.style_stepline)
+plot(i_showStruct ? dsEq : na, "Short dealing eq", color = color.new(color.maroon, 30), style = plot.style_stepline)
+
+// --- Asian range -------------------------------------------------------------
+plot(asiaHiFinal, "Asian high", color = color.new(color.purple, 30), style = plot.style_stepline)
+plot(asiaLoFinal, "Asian low",  color = color.new(color.purple, 30), style = plot.style_stepline)
+
+// --- FVG boxes with recycling ------------------------------------------------
+var array<box> fvgBoxes = array.new<box>()
+maxFvgBoxes = 40
+
+drawFvg(float top, float bot, color c) =>
+    box b = box.new(bar_index, top, bar_index + i_fvgTtlBars, bot,
+         border_color = color.new(c, 40), bgcolor = color.new(c, 88))
+    array.push(fvgBoxes, b)
+    if array.size(fvgBoxes) > maxFvgBoxes
+        box old = array.shift(fvgBoxes)
+        box.delete(old)
+
+if i_showFvg and newFvgUp
+    drawFvg(fvgUpTop, fvgUpBot, color.teal)
+if i_showFvg and newFvgDn
+    drawFvg(fvgDnTop, fvgDnBot, color.maroon)
+
+// --- Event markers -----------------------------------------------------------
+plotshape(sweptLow,  "Sweep low",  style = shape.triangleup,   location = location.belowbar, color = color.new(color.green, 0), size = size.tiny)
+plotshape(sweptHigh, "Sweep high", style = shape.triangledown, location = location.abovebar, color = color.new(color.red,   0), size = size.tiny)
+plotshape(chochUp,   "CHoCH up",   style = shape.labelup,      location = location.belowbar, color = color.new(color.lime,  0), size = size.tiny, text = "C")
+plotshape(chochDown, "CHoCH down", style = shape.labeldown,    location = location.abovebar, color = color.new(color.orange,0), size = size.tiny, text = "C")
+
+// --- Diagnostics table -------------------------------------------------------
+// Reads back the values that are easiest to get silently wrong: the instrument's
+// actual tick size, whether the HTF bias resolved at all, and whether the order
+// flow proxy is finding any intrabars.
+var table dbg = table.new(position.top_right, 2, 8, border_width = 1)
+if barstate.islast
+    table.cell(dbg, 0, 6, "venue",     text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 6, (isCrypto ? "crypto" : syminfo.type) + (hasVolume ? " / real vol" : " / NO vol"),
+         text_color = hasVolume ? color.green : color.orange, text_size = size.tiny)
+    table.cell(dbg, 0, 7, "gold week", text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 7, not i_mimicGoldHours ? "not enforced" : goldClosed ? "CLOSED" : "open", text_size = size.tiny)
+    table.cell(dbg, 0, 0, "mintick",   text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 0, str.tostring(tick), text_size = size.tiny)
+    table.cell(dbg, 0, 1, "HTF bias",  text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 1, htfBias == 1 ? "bull" : htfBias == -1 ? "bear" : "none", text_size = size.tiny)
+    table.cell(dbg, 0, 2, "trend",     text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 2, trend == 1 ? "bull" : trend == -1 ? "bear" : "none", text_size = size.tiny)
+    table.cell(dbg, 0, 3, "trades today", text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 3, str.tostring(tradesToday), text_size = size.tiny)
+    table.cell(dbg, 0, 4, "OF filter", text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 4, ofUnavailable ? "ON but NO VOLUME" : i_useOfFilter ? str.tostring(ofDelta, "#.##") + " (" + str.tostring(ofBars) + " bars)" : "off",
+         text_color = ofUnavailable ? color.red : color.white, text_size = size.tiny)
+    table.cell(dbg, 0, 5, "ATR(14)",   text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 5, str.tostring(atr14, format.mintick), text_size = size.tiny)

@@ -1,0 +1,55 @@
+// =============================================================================
+//  55 - DEALING RANGE (premium / discount, done properly)
+// =============================================================================
+//  WHY THIS FILE REPLACED THE ORIGINAL PREMIUM/DISCOUNT FILTER
+//
+//  v1 measured premium/discount against the CURRENT swing range:
+//      rangeHi = lastSwingHi ; inDiscount = close < midpoint(rangeHi, rangeLo)
+//
+//  That is self-defeating. A bullish CHoCH is DEFINED as close > lastSwingHi, so
+//  at the moment of the shift price sits ABOVE the range high - i.e. in premium
+//  by construction. Requiring `chochUpArmed and inDiscount` therefore demanded
+//  two nearly mutually exclusive things, and the strategy produced ~4 trades in
+//  two years. The win rate was never the problem; the funnel was.
+//
+//  THE CORRECT CONSTRUCTION: a dealing range is the leg being retraced. For a
+//  long it runs from the LOW THAT TOOK LIQUIDITY (the sweep low) up to the
+//  highest high made since the structure shift. Discount is the lower half of
+//  THAT range. This is well defined from the CHoCH bar onward - it needs no new
+//  pivot to confirm - and it is what practitioners actually mean.
+//
+//  Second correction: the filter now tests the ENTRY PRICE, not the current
+//  close. We are placing a resting limit order at the FVG midpoint, so the
+//  question is whether that ORDER sits in discount. Where price happens to be
+//  when the signal forms is irrelevant to the fill.
+// =============================================================================
+
+// --- Bullish dealing range: swept low -> expansion high ----------------------
+var float dlLo  = na
+var float dlHi  = na
+var int   dlBar = na
+
+if chochUp
+    // Anchor to the liquidity that was taken. Fall back to the local low if the
+    // shift somehow arrives without a recorded sweep.
+    dlLo  := nz(sweepLoPrice, low)
+    dlHi  := high
+    dlBar := bar_index
+else if not na(dlHi)
+    dlHi := math.max(dlHi, high)
+
+float dlEq = na(dlHi) or na(dlLo) ? na : (dlHi + dlLo) / 2.0
+
+// --- Bearish dealing range: swept high -> expansion low ----------------------
+var float dsHi  = na
+var float dsLo  = na
+var int   dsBar = na
+
+if chochDown
+    dsHi  := nz(sweepHiPrice, high)
+    dsLo  := low
+    dsBar := bar_index
+else if not na(dsLo)
+    dsLo := math.min(dsLo, low)
+
+float dsEq = na(dsHi) or na(dsLo) ? na : (dsHi + dsLo) / 2.0

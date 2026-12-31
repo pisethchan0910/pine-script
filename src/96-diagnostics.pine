@@ -1,0 +1,236 @@
+// =============================================================================
+//  96 - SIGNAL FUNNEL
+//
+//  When a strategy produces four trades in two years, the win rate is not the
+//  finding - the finding is that almost nothing reaches the entry. But "which
+//  gate killed them?" is unanswerable by reading the source, because the answer
+//  depends on the data.
+//
+//  So count it. Each row is the number of BARS that survived every gate up to
+//  and including that row, cumulatively. The row where the number collapses is
+//  the filter to interrogate. Read it top to bottom and the bottleneck is
+//  obvious in one glance.
+//
+//  Note these are BAR counts, not trade counts: one setup can stay valid for
+//  several bars. Use them to compare gates against each other, not as a
+//  prediction of trade frequency. The last two rows are the real trade counts.
+// =============================================================================
+
+// One declaration per line: Pine has no comma-separated declaration form.
+var int nBars = 0
+var int cL1 = 0
+var int cL2 = 0
+var int cL3 = 0
+var int cL4 = 0
+var int cL5 = 0
+var int cL6 = 0
+var int cL7 = 0
+var int cL8 = 0
+var int cL9 = 0
+var int cL10 = 0
+var int cL11 = 0
+var int cS1 = 0
+var int cS2 = 0
+var int cS3 = 0
+var int cS4 = 0
+var int cS5 = 0
+var int cS6 = 0
+var int cS7 = 0
+var int cS8 = 0
+var int cS9 = 0
+var int cS10 = 0
+var int cS11 = 0
+var int cLOrders = 0
+var int cSOrders = 0
+
+nBars += 1
+if gL1
+    cL1 += 1
+if gL2
+    cL2 += 1
+if gL3
+    cL3 += 1
+if gL4
+    cL4 += 1
+if gL5
+    cL5 += 1
+if gL6
+    cL6 += 1
+if gL7
+    cL7 += 1
+if gL8
+    cL8 += 1
+if gL9
+    cL9 += 1
+if gL10
+    cL10 += 1
+if gL11
+    cL11 += 1
+
+if gS1
+    cS1 += 1
+if gS2
+    cS2 += 1
+if gS3
+    cS3 += 1
+if gS4
+    cS4 += 1
+if gS5
+    cS5 += 1
+if gS6
+    cS6 += 1
+if gS7
+    cS7 += 1
+if gS8
+    cS8 += 1
+if gS9
+    cS9 += 1
+if gS10
+    cS10 += 1
+if gS11
+    cS11 += 1
+
+if longSetup
+    cLOrders += 1
+if shortSetup
+    cSOrders += 1
+
+// =============================================================================
+//  MAXIMUM FAVOURABLE EXCURSION - how far trades ACTUALLY run
+//
+//  This is the measurement that settles the target question. A fixed 2R target
+//  is only right if trades reliably reach 2R; if the typical trade stalls at
+//  1.4R and reverses, a 2R target converts winners into losers, and if trades
+//  routinely sail past 3R the target is leaving money behind. Guessing at R:R
+//  from the win rate alone cannot distinguish those two cases - MFE can.
+//
+//  Everything is expressed in R (excursion / initial stop distance) so it is
+//  comparable across trades of different volatility.
+// =============================================================================
+var float mfeR      = 0.0
+var float sumMfeR   = 0.0
+var int   nTrades   = 0
+var int   nHit1R    = 0
+var int   nHit2R    = 0
+var int   nHit3R    = 0
+var float entryPxLive = na
+var float riskLive    = na
+
+bool posOpened = strategy.position_size != 0 and strategy.position_size[1] == 0
+bool posClosed = strategy.position_size == 0 and strategy.position_size[1] != 0
+
+if posOpened
+    entryPxLive := strategy.position_avg_price
+    riskLive    := pendingRisk
+    mfeR        := 0.0
+
+// Track the best excursion reached while the position is open. Uses the bar
+// extreme, not the close, because that is what a target would actually have hit.
+if strategy.position_size > 0 and not na(entryPxLive) and nz(riskLive, 0) > 0
+    mfeR := math.max(mfeR, (high - entryPxLive) / riskLive)
+else if strategy.position_size < 0 and not na(entryPxLive) and nz(riskLive, 0) > 0
+    mfeR := math.max(mfeR, (entryPxLive - low) / riskLive)
+
+if posClosed
+    sumMfeR += mfeR
+    nTrades += 1
+    if mfeR >= 1.0
+        nHit1R += 1
+    if mfeR >= 2.0
+        nHit2R += 1
+    if mfeR >= 3.0
+        nHit3R += 1
+
+// =============================================================================
+//  COST EFFICIENCY
+//
+//  Commission expressed as a fraction of risk, which is the only form that
+//  matters. Because size is derived from a fixed dollar risk, a TIGHTER stop
+//  means a LARGER position and therefore proportionally more commission - so
+//  cost in R rises as stops shrink. Read from the emulator's own per-trade
+//  commission rather than re-deriving it from the profile, so it stays correct
+//  whichever cost model was built.
+// =============================================================================
+var float sumComm    = 0.0
+var float sumRiskUsd = 0.0
+var float sumStopDist = 0.0
+
+if posClosed and strategy.closedtrades > 0
+    sumComm     += strategy.closedtrades.commission(strategy.closedtrades - 1)
+    sumRiskUsd  += strategy.equity * (i_riskPct / 100.0)
+    sumStopDist += nz(riskLive, 0)
+
+// --- Render -------------------------------------------------------------------
+pctOf(int n, int total) =>
+    total > 0 ? str.tostring(n * 100.0 / total, "#.##") + "%" : "-"
+
+var table fun = table.new(position.bottom_right, 4, 21, border_width = 1,
+     frame_color = color.gray, frame_width = 1)
+
+// Function declarations must be at GLOBAL scope - Pine rejects them inside an
+// indented block, so these live here rather than next to their call sites.
+zoneRow(int row, string label, int hits) =>
+    table.cell(fun, 0, row, label, text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, row, str.tostring(hits), text_size = size.tiny)
+    table.cell(fun, 2, row, "", text_size = size.tiny)
+    table.cell(fun, 3, row, nTrades > 0 ? pctOf(hits, nTrades) : "-", text_color = color.gray, text_size = size.tiny)
+
+funRow(int row, string label, int lv, int sv, int total) =>
+    table.cell(fun, 0, row, label, text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, row, str.tostring(lv), text_size = size.tiny)
+    table.cell(fun, 2, row, str.tostring(sv), text_size = size.tiny)
+    table.cell(fun, 3, row, pctOf(lv + sv, total * 2), text_color = color.gray, text_size = size.tiny)
+
+if i_showFunnel and barstate.islast
+    // The gate rows below describe the ICT chain. When the zone model is active
+    // those gates are computed but NOT used, so the header says which model is
+    // actually driving entries - otherwise the table reads as if the ICT stack
+    // were still in control.
+    table.cell(fun, 0, 0, useZoneModel ? "FUNNEL (ict gates - NOT in use)" : "SIGNAL FUNNEL", text_color = useZoneModel ? color.orange : color.white, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 0, "long",  text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 2, 0, "short", text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 3, 0, "% bars", text_color = color.white, text_size = size.tiny)
+
+    funRow(1,  "bars total",     nBars, nBars, nBars)
+    funRow(2,  "+ session/week", cL1, cS1, nBars)
+    funRow(3,  "+ cooldown/cap", cL2, cS2, nBars)
+    funRow(4,  "+ HTF bias",     cL3, cS3, nBars)
+    funRow(5,  "+ sweep",        cL4, cS4, nBars)
+    funRow(6,  "+ CHoCH",        cL5, cS5, nBars)
+    funRow(7,  "+ FVG live",     cL6, cS6, nBars)
+    funRow(8,  "+ order flow",   cL7, cS7, nBars)
+    funRow(9,  "+ discount/prem",cL8, cS8, nBars)
+    funRow(10, "+ HTF zone",     cL9,  cS9,  nBars)
+    funRow(11, "+ vol regime",   cL10, cS10, nBars)
+    funRow(12, "+ DXY",          cL11, cS11, nBars)
+    funRow(13, "orders placed",  cLOrders, cSOrders, nBars)
+
+    table.cell(fun, 0, 14, "closed trades", text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 14, str.tostring(strategy.closedtrades), text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 2, 14, "wins " + str.tostring(strategy.wintrades), text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 3, 14, strategy.closedtrades > 0 ? pctOf(strategy.wintrades, strategy.closedtrades) : "-",
+         text_color = color.gray, text_size = size.tiny)
+
+    // --- Target geometry: what the MFE distribution says ---------------------
+    table.cell(fun, 0, 15, "TARGET GEOMETRY", text_color = color.white, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 15, "count", text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 2, 15, "of " + str.tostring(nTrades), text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 3, 15, "share", text_color = color.white, text_size = size.tiny)
+
+    zoneRow(16, "reached 1R", nHit1R)
+    zoneRow(17, "reached 2R", nHit2R)
+    zoneRow(18, "reached 3R", nHit3R)
+
+    table.cell(fun, 0, 19, "avg MFE (R)", text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 19, nTrades > 0 ? str.tostring(sumMfeR / nTrades, "#.##") : "-", text_color = color.yellow, text_size = size.tiny)
+    table.cell(fun, 2, 19, "avg stop", text_color = color.gray, text_size = size.tiny)
+    table.cell(fun, 3, 19, nTrades > 0 ? str.tostring(sumStopDist / nTrades, format.mintick) : "-", text_size = size.tiny)
+
+    // Commission as a share of risk. Anything approaching 0.10R is a structural
+    // drag that no amount of signal tuning will overcome.
+    table.cell(fun, 0, 20, "cost per trade (R)", text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    float costR = sumRiskUsd > 0 ? sumComm / sumRiskUsd : na
+    table.cell(fun, 1, 20, na(costR) ? "-" : str.tostring(costR, "#.###"),
+         text_color = na(costR) ? color.gray : costR > 0.08 ? color.red : color.green, text_size = size.tiny)
+    table.cell(fun, 2, 20, "total $", text_color = color.gray, text_size = size.tiny)
+    table.cell(fun, 3, 20, str.tostring(sumComm, "#.##"), text_size = size.tiny)

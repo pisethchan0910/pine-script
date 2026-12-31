@@ -1,0 +1,17 @@
+# Playwright / Chrome persistent profile used to hold the TradingView session.
+# NEVER commit this - it contains live session cookies for your account.
+.tv-profile/
+.tv-profile.state.json
+
+# Driver output
+artifacts/
+
+node_modules/
+npm-debug.log*
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+data/

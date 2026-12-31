@@ -1,0 +1,307 @@
+// =============================================================================
+//  90 - ENTRIES, EXITS, ALERTS
+//
+//  THE v1 SETUP, in words (long side; short is the mirror):
+//    1. Price is inside a killzone and not near the daily break.
+//    2. Higher-timeframe bias is bullish.
+//    3. Sellside liquidity was recently swept - a wick took out a swing low or
+//       the Asian low and closed back above it.
+//    4. Market structure then SHIFTED bullish (CHoCH) within the arming window.
+//    5. That displacement leg left a bullish fair value gap.
+//    6. Price is in discount (below the dealing-range midpoint).
+//  -> place a LIMIT buy at the FVG's consequent encroachment (midpoint),
+//     stop below the sweep low, target at a fixed R multiple.
+//
+//  Five concepts, one entry trigger. Held deliberately small: every extra
+//  confluence condition on a 1m/5m gold chart cuts the sample size faster than
+//  it improves the edge, and gold scalping backtests are already fragile enough
+//  that overfitting is the default outcome rather than a risk.
+// =============================================================================
+
+// --- Arming latches for the structure shift ----------------------------------
+// chochUp is true only on the exact bar the shift is detected, but the FVG that
+// justifies the entry may print a bar or two later. These latches keep the
+// setup alive for a bounded window instead of requiring simultaneity.
+var int barsSinceChochUp = 100000
+var int barsSinceChochDn = 100000
+barsSinceChochUp := chochUp   ? 0 : barsSinceChochUp + 1
+barsSinceChochDn := chochDown ? 0 : barsSinceChochDn + 1
+bool chochUpArmed = barsSinceChochUp <= i_sweepLookback
+bool chochDnArmed = barsSinceChochDn <= i_sweepLookback
+
+// --- Gate composition --------------------------------------------------------
+// Every operand here is a plain bool or int computed earlier at global scope.
+// Nothing calls ta.* inline, so lazy and/or cannot starve an indicator.
+bool biasLongOk  = not i_useHtfBias  or htfBias ==  1
+bool biasShortOk = not i_useHtfBias  or htfBias == -1
+bool ofLongOk    = not i_useOfFilter or ofBull
+bool ofShortOk   = not i_useOfFilter or ofBear
+bool flat        = strategy.position_size == 0
+
+// --- Which zone supplies the entry price? ------------------------------------
+// Either a live FVG or - if enabled - a live inverse FVG. The FRESHER of the two
+// wins, because the more recent imbalance is the one price is currently reacting
+// to. The IFVG is an alternative TRIGGER, so enabling it adds setups instead of
+// filtering them away.
+bool ifvgUpOk = i_useIfvg and ifvgUpLive
+bool ifvgDnOk = i_useIfvg and ifvgDnLive
+
+bool useIfvgLong  = ifvgUpOk and (not fvgUpLive or nz(ifvgUpBar, -1) > nz(fvgUpBar, -1))
+bool useIfvgShort = ifvgDnOk and (not fvgDnLive or nz(ifvgDnBar, -1) > nz(fvgDnBar, -1))
+
+float longCe   = useIfvgLong  ? ifvgUpCe  : fvgUpCe
+float longBot  = useIfvgLong  ? ifvgUpBot : fvgUpBot
+float longTop  = useIfvgLong  ? ifvgUpTop : fvgUpTop
+float shortCe  = useIfvgShort ? ifvgDnCe  : fvgDnCe
+float shortTop = useIfvgShort ? ifvgDnTop : fvgDnTop
+float shortBot = useIfvgShort ? ifvgDnBot : fvgDnBot
+
+// Resting level inside the zone. Price falls INTO a bullish zone from above, so
+// its TOP is the near (proximal) edge; for a bearish zone the BOTTOM is.
+float longEntry  = i_entryLevel == "proximal" ? longTop  : i_entryLevel == "distal" ? longBot  : longCe
+float shortEntry = i_entryLevel == "proximal" ? shortBot : i_entryLevel == "distal" ? shortTop : shortCe
+
+bool zoneLongAvail  = fvgUpLive or ifvgUpOk
+bool zoneShortAvail = fvgDnLive or ifvgDnOk
+
+// STRUCTURAL DEPENDENCY, not a preference. The zone supplies the entry PRICE, so
+// a live one is required to place an order no matter what the "Require a fair
+// value gap" toggle says.
+//
+// fvgUpCe and friends are `var` and are never reset to na, so without this guard
+// switching that toggle off did NOT remove the FVG requirement - it left the
+// strategy resting limit orders at the midpoint of a gap that had already been
+// invalidated, sometimes hours earlier. A stale level with no meaning behind it.
+// Any backtest produced that way is an artifact of the bookkeeping, not a result.
+bool zoneLongUsable  = zoneLongAvail  and not na(longEntry)  and not na(longBot)
+bool zoneShortUsable = zoneShortAvail and not na(shortEntry) and not na(shortTop)
+
+// Premium/discount is tested against the ENTRY PRICE and the dealing range from
+// 55-dealingrange.pine - not against the current close and the current swing
+// range, which was the bug that starved v1 down to ~4 trades in two years.
+bool pdLongOk  = not i_usePdFilter or (not na(dlEq) and not na(longEntry)  and longEntry  <= dlEq)
+bool pdShortOk = not i_usePdFilter or (not na(dsEq) and not na(shortEntry) and shortEntry >= dsEq)
+
+bool sweepLongOk  = not i_requireSweep or sweepLoArmed
+bool sweepShortOk = not i_requireSweep or sweepHiArmed
+bool chochLongOk  = not i_requireChoch or chochUpArmed
+bool chochShortOk = not i_requireChoch or chochDnArmed
+bool fvgLongOk    = not i_requireFvg   or zoneLongAvail
+bool fvgShortOk   = not i_requireFvg   or zoneShortAvail
+
+// --- HTF order block / breaker gate ------------------------------------------
+// Asks only whether the entry price sits inside the active HTF zone (plus an ATR
+// tolerance). Zone resolution lives in 65-htfzone.pine.
+bool htfZoneLongOk  = zoneOff or (zUpLive and not na(zUpLo) and longEntry  >= zUpLo - zoneTol and longEntry  <= zUpHi + zoneTol)
+bool htfZoneShortOk = zoneOff or (zDnLive and not na(zDnLo) and shortEntry >= zDnLo - zoneTol and shortEntry <= zDnHi + zoneTol)
+
+// --- Volatility regime gate --------------------------------------------------
+bool volOk = i_volRegime == "both" or (i_volRegime == "high only" and hiVol) or (i_volRegime == "low only" and not hiVol)
+
+// --- DXY confirmation gate ---------------------------------------------------
+// "trend": gold long only while the dollar is BELOW its EMA. The inverse mapping
+//          is the whole point - a rising dollar is a headwind for gold.
+// "smt":   require the divergence computed in 20-context.
+bool dxyLongOk  = i_dxyMode == "off" ? true : i_dxyMode == "trend" ? dxyBias <= 0 : smtBull
+bool dxyShortOk = i_dxyMode == "off" ? true : i_dxyMode == "trend" ? dxyBias >= 0 : smtBear
+
+// --- Funnel stages -----------------------------------------------------------
+// Deliberately written as a CUMULATIVE chain rather than one flat `and`, so
+// 96-diagnostics.pine can count survivors at each step and show exactly where
+// candidate trades die. Cheap: these are plain bools already computed above.
+bool gL1 = kzOk and breakOk and weekOk
+bool gL2 = gL1 and cooldownOk and dailyOk
+bool gL3 = gL2 and biasLongOk
+bool gL4 = gL3 and sweepLongOk
+bool gL5 = gL4 and chochLongOk
+bool gL6 = gL5 and fvgLongOk
+bool gL7 = gL6 and ofLongOk
+bool gL8 = gL7 and pdLongOk
+bool gL9  = gL8 and htfZoneLongOk
+bool gL10 = gL9 and volOk
+bool gL11 = gL10 and dxyLongOk
+
+bool gS1 = kzOk and breakOk and weekOk
+bool gS2 = gS1 and cooldownOk and dailyOk
+bool gS3 = gS2 and biasShortOk
+bool gS4 = gS3 and sweepShortOk
+bool gS5 = gS4 and chochShortOk
+bool gS6 = gS5 and fvgShortOk
+bool gS7 = gS6 and ofShortOk
+bool gS8 = gS7 and pdShortOk
+bool gS9  = gS8 and htfZoneShortOk
+bool gS10 = gS9 and volOk
+bool gS11 = gS10 and dxyShortOk
+
+bool dirLongOk  = i_direction != "short only"
+bool dirShortOk = i_direction != "long only"
+
+// --- Entry model selection ----------------------------------------------------
+// Two models share every gate above (sessions, throttle, direction) and every
+// exit below. They differ only in what constitutes a SETUP and where the entry
+// and stop sit, which is exactly the comparison worth running.
+//
+//   ict   - sweep + CHoCH + FVG + discount, resting limit at the zone level
+//   zones - price tests a FRESH higher-timeframe zone and the oscillators say it
+//           will hold rather than break; market entry on the testing bar
+bool useZoneModel = i_entryModel == "zones"
+
+// Session/throttle/direction apply to both models. The zone model deliberately
+// does NOT inherit the HTF-bias, sweep, CHoCH or discount gates - carrying those
+// over would make it the same strategy wearing a different entry, and there
+// would be nothing to compare.
+bool baseOk = kzOk and breakOk and weekOk and cooldownOk and dailyOk
+
+bool longSetup  = useZoneModel ? (flat and baseOk and dirLongOk  and zoneLongSignal)
+     : (flat and gL11 and dirLongOk  and zoneLongUsable)
+bool shortSetup = useZoneModel ? (flat and baseOk and dirShortOk and zoneShortSignal)
+     : (flat and gS11 and dirShortOk and zoneShortUsable)
+
+// --- Webhook payload ---------------------------------------------------------
+// Built by concatenation rather than str.format so there is no ambiguity about
+// brace escaping in the JSON. Keep the result well under 4,000 characters: the
+// Pine-side string limit is ~40,960 but TradingView separately caps the ALERT
+// DIALOG message field at 4,000, and that is the one the webhook body comes from.
+//
+// "key" is an idempotency key. Webhook delivery is at-most-once with a 3-second
+// timeout and no documented retry, and TradingView admits webhooks "may
+// occasionally fail to reach the specified URL" - so the executor must be able
+// to recognise a duplicate rather than trust arrival-exactly-once.
+// Assembled as a sequence of COMPLETE statements, not one continued expression.
+// Pine treats a continuation line that dedents back to the statement's own indent
+// as a brand new statement, so a trailing "+" followed by a dedented line raises
+// "end of line without line continuation" (CE10156). The first version of this
+// function closed its JSON with a '}' dedented to the function-body indent and
+// failed to compile for exactly that reason. Sequential ":=" has no such trap.
+alertJson(string action, float px, float sl, float tp, float q) =>
+    string s = '{"v":1,"strat":"ICT-XAU-v1"'
+    s := s + ',"action":"' + action + '"'
+    s := s + ',"symbol":"' + syminfo.tickerid + '"'
+    s := s + ',"tf":"' + timeframe.period + '"'
+    s := s + ',"price":' + str.tostring(px, format.mintick)
+    s := s + ',"sl":' + str.tostring(sl, format.mintick)
+    s := s + ',"tp":' + str.tostring(tp, format.mintick)
+    s := s + ',"qty":' + str.tostring(q, "#.####")
+    s := s + ',"key":"' + str.tostring(time, "#") + "-" + action + '"'
+    s := s + '}'
+    s
+
+// --- Long --------------------------------------------------------------------
+// Stop distance at order time is carried forward so the diagnostics can express
+// excursions and commission in R rather than dollars.
+var float pendingStop = na
+var float pendingRisk = na
+// Trade context captured at ORDER time and carried to the fill, so 97-attribution
+// can bucket each closed trade by what actually produced it.
+var bool  pendingIsIfvg = false
+var bool  pendingIsAsia = false
+var int longOrderBar = na
+
+if longSetup
+    // The zone model enters at MARKET on the bar that tests the zone, so the
+    // reference price is the close. The ICT model rests a limit at a computed
+    // level. 92-exits recomputes R from the actual fill either way, so the
+    // approximation here only affects sizing and the initial target.
+    float entryPx = useZoneModel ? close : longEntry
+    // Stop anchor: see i_stopAnchor. "zone" keeps 1R small so the target stays
+    // reachable; "sweep" is structurally purer but often puts 1R far away.
+    float anchorZone  = longBot
+    float anchorSweep = nz(sweepLoPrice, longBot)
+    float baseLo = useZoneModel ? testBullBot : i_stopAnchor == "zone" ? anchorZone : i_stopAnchor == "sweep" ? anchorSweep : math.min(anchorSweep, anchorZone)
+    float stopPx  = baseLo - atr14 * i_stopBufAtr
+    float dist    = entryPx - stopPx
+    if dist > 0 and dist >= atr14 * i_minStopAtr
+        float q = qtyFor(entryPx, stopPx)
+        if q > 0
+            // Recorded for exit management (92-exits) and the diagnostics (96).
+            pendingStop   := stopPx
+            pendingRisk   := dist
+            pendingIsIfvg := useIfvgLong
+            pendingIsAsia := sweepLoWasAsia
+            float tp1 = entryPx + dist * i_partialR
+            float tp2 = entryPx + dist * (i_usePartial ? i_runnerR : i_rr)
+            // Market when the zone model is active - the setup IS the touch, so a
+            // resting limit would simply miss it.
+            if useZoneModel
+                strategy.entry("L", strategy.long, qty = q,
+                     alert_message = alertJson("buy", entryPx, stopPx, tp2, q))
+            else
+                strategy.entry("L", strategy.long, qty = q, limit = entryPx,
+                     alert_message = alertJson("buy", entryPx, stopPx, tp2, q))
+            // Exits are attached AT ORDER TIME, with from_entry, so protection
+            // exists from the moment the entry fills rather than from the next
+            // bar close. 92-exits.pine only re-issues them to move the stop.
+            //
+            // stop= and limit= ONLY. In v6 strategy.exit() evaluates relative AND
+            // absolute parameters, so the old v5 habit of passing a throwaway
+            // profit=0 alongside limit= now exits instantly.
+            if i_usePartial
+                strategy.exit("L-x1", from_entry = "L", qty_percent = i_partialPct, stop = stopPx, limit = tp1,
+                     alert_message = alertJson("partial_long", entryPx, stopPx, tp1, q))
+                strategy.exit("L-x2", from_entry = "L", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_long", entryPx, stopPx, tp2, q))
+            else
+                strategy.exit("L-x2", from_entry = "L", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_long", entryPx, stopPx, tp2, q))
+            // Only stamp the FIRST bar of a setup episode. Stamping every bar
+            // reset the TTL continuously, so "cancel after N bars" never fired
+            // and a stale order could rest for as long as the setup stayed armed.
+            if na(longOrderBar)
+                longOrderBar := bar_index
+
+// --- Short -------------------------------------------------------------------
+var int shortOrderBar = na
+
+if shortSetup
+    float entryPx = useZoneModel ? close : shortEntry
+    float anchorZoneS  = shortTop
+    float anchorSweepS = nz(sweepHiPrice, shortTop)
+    float baseHi = useZoneModel ? testBearTop : i_stopAnchor == "zone" ? anchorZoneS : i_stopAnchor == "sweep" ? anchorSweepS : math.max(anchorSweepS, anchorZoneS)
+    float stopPx  = baseHi + atr14 * i_stopBufAtr
+    float dist    = stopPx - entryPx
+    if dist > 0 and dist >= atr14 * i_minStopAtr
+        float q = qtyFor(entryPx, stopPx)
+        if q > 0
+            pendingStop   := stopPx
+            pendingRisk   := dist
+            pendingIsIfvg := useIfvgShort
+            pendingIsAsia := sweepHiWasAsia
+            float tp1 = entryPx - dist * i_partialR
+            float tp2 = entryPx - dist * (i_usePartial ? i_runnerR : i_rr)
+            if useZoneModel
+                strategy.entry("S", strategy.short, qty = q,
+                     alert_message = alertJson("sell", entryPx, stopPx, tp2, q))
+            else
+                strategy.entry("S", strategy.short, qty = q, limit = entryPx,
+                     alert_message = alertJson("sell", entryPx, stopPx, tp2, q))
+            if i_usePartial
+                strategy.exit("S-x1", from_entry = "S", qty_percent = i_partialPct, stop = stopPx, limit = tp1,
+                     alert_message = alertJson("partial_short", entryPx, stopPx, tp1, q))
+                strategy.exit("S-x2", from_entry = "S", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_short", entryPx, stopPx, tp2, q))
+            else
+                strategy.exit("S-x2", from_entry = "S", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_short", entryPx, stopPx, tp2, q))
+            if na(shortOrderBar)
+                shortOrderBar := bar_index
+
+// --- Cancel stale working orders ---------------------------------------------
+// A resting limit order whose justification has expired is how scalping
+// strategies quietly accumulate phantom fills hours after the setup died.
+bool longStale  = not na(longOrderBar)  and (bar_index - longOrderBar  > i_orderTtlBars or not zoneLongAvail)
+bool shortStale = not na(shortOrderBar) and (bar_index - shortOrderBar > i_orderTtlBars or not zoneShortAvail)
+
+if flat and longStale
+    strategy.cancel("L")
+    longOrderBar := na
+if flat and shortStale
+    strategy.cancel("S")
+    shortOrderBar := na
+
+// --- Bookkeeping -------------------------------------------------------------
+bool justEntered = strategy.position_size != 0 and strategy.position_size[1] == 0
+if justEntered
+    lastTradeBar := bar_index
+    tradesToday  += 1
+    longOrderBar  := na
+    shortOrderBar := na

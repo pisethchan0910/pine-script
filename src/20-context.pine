@@ -1,0 +1,178 @@
+// =============================================================================
+//  20 - CONTEXT
+//  Every ta.* and request.* call in the whole strategy lives HERE, at global
+//  scope, assigned to a variable. Nothing below this file may call ta.* inline.
+//
+//  WHY THIS FILE EXISTS: Pine v6 evaluates `and`/`or` lazily. If a ta.* call
+//  sits on the right-hand side of an `and` whose left side is false, the call
+//  is never evaluated on that bar. ta.* functions maintain per-bar internal
+//  state (ta.ema, ta.atr, ta.rsi, ta.pivothigh all do), so skipping bars
+//  silently produces wrong values with no error. The v5->v6 auto-converter
+//  does not catch this. Hoisting is the only reliable fix.
+// =============================================================================
+
+// --- Instrument facts, read at runtime rather than hardcoded -----------------
+// XAUUSD feeds disagree on decimal places (2 vs 3), and every stop distance,
+// slippage figure and "minimum gap size" below is expressed in mintick so the
+// strategy behaves identically on OANDA:XAUUSD, CAPITALCOM:GOLD, etc.
+float tick = syminfo.mintick
+
+// --- Venue awareness ---------------------------------------------------------
+// The same source is built for two venues: a gold CFD (traded) and
+// BINANCE:PAXGUSDT (backtest proxy, real order-book volume). Rather than trust
+// the operator to match profile to chart, detect the venue at runtime.
+bool isCrypto = syminfo.type == "crypto"
+
+// Does this feed carry real traded volume? Probed, never assumed. A gold CFD
+// reports either nothing at all (FOREX.COM, TVC) or the broker's TICK COUNT
+// (OANDA, Capital.com) - never contracts. An exchange order book reports real
+// size. Averaged over 50 bars so a single missing bar does not flip the answer.
+float volAvg50 = ta.sma(nz(volume), 50)
+bool  hasVolume = volAvg50 > 0
+
+// --- Volatility --------------------------------------------------------------
+float atr14 = ta.atr(14)
+
+// Volatility REGIME, not level. A reversal setup behaves differently in quiet
+// chop than in an expansion phase, and the absolute ATR is useless for telling
+// them apart because gold's ATR drifts with price. Comparing ATR to its own
+// 100-bar mean is scale-free and costs one parameter.
+float atrAvg100 = ta.sma(atr14, 100)
+bool  hiVol = not na(atrAvg100) and atr14 > atrAvg100
+
+// --- Pivots ------------------------------------------------------------------
+// ta.pivothigh(l, r) cannot confirm a pivot until r bars have elapsed. The
+// value returned on THIS bar describes the bar r bars ago. We therefore act on
+// the detection bar and never claim the signal was available at the pivot.
+float pivotHi = ta.pivothigh(high, i_swingLen, i_swingLen)
+float pivotLo = ta.pivotlow(low,  i_swingLen, i_swingLen)
+
+// --- Higher-timeframe bias ---------------------------------------------------
+// NON-REPAINTING HTF PATTERN. The expression is offset [1] INSIDE the request
+// and lookahead is ON. Together these always return the last CONFIRMED higher
+// timeframe value, identically on historical and realtime bars.
+//
+// Using lookahead_on WITHOUT the [1] offset leaks future data and manufactures
+// a spectacular fake edge. Using neither means the value updates on the still
+// forming HTF bar, so the bias flips mid-bar and live will not match history.
+// This is the single most common way an MTF strategy ships broken.
+float htfCloseConf = request.security(syminfo.tickerid, i_htf, close[1],                  lookahead = barmerge.lookahead_on)
+float htfEmaConf   = request.security(syminfo.tickerid, i_htf, ta.ema(close, i_htfEmaLen)[1], lookahead = barmerge.lookahead_on)
+
+// Tri-state as INT, never bool: in v6 a bool can no longer be na, so the old
+// v5 three-state `bool x = na` idiom is a compile error waiting to happen.
+int htfBias = 0
+if not na(htfCloseConf) and not na(htfEmaConf)
+    htfBias := htfCloseConf > htfEmaConf ? 1 : htfCloseConf < htfEmaConf ? -1 : 0
+
+// --- Higher-timeframe candles for the optional order-block zone --------------
+// Fetched as ONE request returning a tuple rather than nine separate calls: the
+// per-script budget is 40 unique request.*() calls but 127 combined tuple
+// elements, so tuples are far cheaper. Every element carries the [1]/[2] offset
+// and lookahead_on, so these are always the last CONFIRMED HTF candles.
+//
+// hz*1 = most recently closed HTF bar, hz*2 = the one before it.
+[hzO1, hzH1, hzL1, hzC1, hzO2, hzH2, hzL2, hzC2, hzTime] = request.security(
+     syminfo.tickerid, i_htfZoneTf,
+     [open[1], high[1], low[1], close[1], open[2], high[2], low[2], close[2], time[1]],
+     lookahead = barmerge.lookahead_on)
+
+// Detect an HTF bar rollover from its TIMESTAMP, not from a price change - two
+// consecutive HTF bars can share a close, which would silently skip a zone.
+bool htfNewBar = not na(hzTime) and hzTime != hzTime[1]
+
+// --- Break-candle body, for the displacement test ---------------------------
+float bodySize = math.abs(close - open)
+
+// --- DXY confirmation --------------------------------------------------------
+// Gold is priced in dollars, so a strengthening dollar is a mechanical headwind.
+// This is the one input in the whole strategy that is not derived from gold's own
+// price action, which is precisely why it can add information rather than just
+// re-slicing the same series.
+//
+// Requested on the CHART timeframe so the bars align one-for-one, and with the
+// [1] + lookahead_on pattern so it cannot repaint. Six tuple elements, one
+// request slot.
+[dxyC, dxyEma, dxyHH, dxyLL, dxyHHPrev, dxyLLPrev] = request.security(
+     i_dxySym, timeframe.period,
+     [close[1],
+      ta.ema(close, i_dxyEmaLen)[1],
+      ta.highest(high, i_smtLen)[1],
+      ta.lowest(low, i_smtLen)[1],
+      ta.highest(high, i_smtLen)[1 + i_smtLen],
+      ta.lowest(low, i_smtLen)[1 + i_smtLen]],
+     lookahead = barmerge.lookahead_on)
+
+// Dollar direction: 1 = strong (headwind for gold), -1 = weak (tailwind).
+int dxyBias = 0
+if not na(dxyC) and not na(dxyEma)
+    dxyBias := dxyC > dxyEma ? 1 : dxyC < dxyEma ? -1 : 0
+
+// Gold's own extremes over the same windows, for the SMT comparison.
+float goldHH     = ta.highest(high, i_smtLen)
+float goldLL     = ta.lowest(low, i_smtLen)
+float goldHHPrev = ta.highest(high, i_smtLen)[i_smtLen]
+float goldLLPrev = ta.lowest(low, i_smtLen)[i_smtLen]
+
+// SMT divergence, adjusted for the INVERSE correlation. Gold and the dollar
+// normally mirror each other, so gold taking out a low "should" coincide with the
+// dollar taking out a high. When gold makes the lower low and the dollar does NOT
+// make the matching higher high, the move is unconfirmed - typically a stop run
+// rather than a genuine trend leg, which is exactly the bullish case.
+bool goldMadeLL = not na(goldLLPrev) and goldLL < goldLLPrev
+bool goldMadeHH = not na(goldHHPrev) and goldHH > goldHHPrev
+bool dxyMadeHH  = not na(dxyHHPrev)  and not na(dxyHH) and dxyHH > dxyHHPrev
+bool dxyMadeLL  = not na(dxyLLPrev)  and not na(dxyLL) and dxyLL < dxyLLPrev
+
+bool smtBull = goldMadeLL and not dxyMadeHH
+bool smtBear = goldMadeHH and not dxyMadeLL
+
+// --- Bar contiguity ---------------------------------------------------------
+// Used to reject 3-bar patterns that actually straddle the daily maintenance
+// break or the weekend gap. Written as a float multiply rather than an integer
+// division because in v6 `a / 2` on const ints now yields a fraction, and
+// silent arithmetic changes in guard code are hard to spot.
+int   tfMs     = timeframe.in_seconds(timeframe.period) * 1000
+float maxGap3  = tfMs * 2.5
+bool  contig3  = not na(time[2]) and (time - time[2]) <= maxGap3
+
+// --- EMA ribbon + oscillators (simplified zone model) ------------------------
+// Hoisted here like everything else: every one of these is a ta.* call carrying
+// per-bar state, and v6's lazy and/or would silently starve them if they were
+// evaluated inside a condition.
+float emaFast = ta.ema(close, i_emaFast)
+float emaMid  = ta.ema(close, i_emaMid)
+float emaSlow = ta.ema(close, i_emaSlow)
+
+float rsiV = ta.rsi(close, i_rsiLen)
+// ta.stoch returns the raw %K; both smoothings are applied explicitly so the
+// periods mean what the inputs say they mean.
+float stochRaw = ta.stoch(close, high, low, i_stochLen)
+float stochK   = ta.sma(stochRaw, i_stochK)
+float stochD   = ta.sma(stochK, i_stochD)
+
+// --- Higher-timeframe candles for the zone model ------------------------------
+// Three confirmed bars per timeframe, because a 3-bar FVG needs all three and an
+// order block needs the displacement candle plus the one before it. Each element
+// carries its own [n] offset and lookahead_on, so these are always CLOSED bars -
+// reading a forming HTF candle here would repaint every zone on the chart.
+//
+// 13 elements per timeframe, 3 timeframes = 39 of the 127 tuple-element budget,
+// in 3 of the 40 request slots.
+zoneTfBars(simple string tf) =>
+    request.security(syminfo.tickerid, tf,
+         [open[1], high[1], low[1], close[1],
+          open[2], high[2], low[2], close[2],
+          open[3], high[3], low[3], close[3],
+          time[1]],
+         lookahead = barmerge.lookahead_on)
+
+[obA_o1, obA_h1, obA_l1, obA_c1, obA_o2, obA_h2, obA_l2, obA_c2, obA_o3, obA_h3, obA_l3, obA_c3, obA_t] = zoneTfBars(i_obTf1)
+[obB_o1, obB_h1, obB_l1, obB_c1, obB_o2, obB_h2, obB_l2, obB_c2, obB_o3, obB_h3, obB_l3, obB_c3, obB_t] = zoneTfBars(i_obTf2)
+[fvA_o1, fvA_h1, fvA_l1, fvA_c1, fvA_o2, fvA_h2, fvA_l2, fvA_c2, fvA_o3, fvA_h3, fvA_l3, fvA_c3, fvA_t] = zoneTfBars(i_fvgTf2)
+
+// Rollover detected from the TIMESTAMP. Two consecutive HTF candles can share a
+// close, and a price-change test would silently skip those zones entirely.
+bool obA_new = not na(obA_t) and obA_t != obA_t[1]
+bool obB_new = not na(obB_t) and obB_t != obB_t[1]
+bool fvA_new = not na(fvA_t) and fvA_t != fvA_t[1]

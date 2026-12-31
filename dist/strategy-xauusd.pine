@@ -1,0 +1,2268 @@
+//@version=6
+// ===========================================================================
+//  GENERATED FILE - DO NOT EDIT.
+//  Built by tools/build.mjs from 17 modules in src/.
+//  Edit src/*.pine (or profiles/*.json) and re-run `npm run build`.
+//
+//  PROFILE: xauusd  -  Gold CFD (OANDA:XAUUSD and similar) - LIVE / TRADING
+//  Intended symbol: OANDA:XAUUSD
+//
+//  This is the profile you paste onto the chart you actually trade.
+//  commission_value is HALF the typical round-turn spread per ounce, charged
+//  per side, so a round turn costs ~2x this. Do NOT also widen entries by the
+//  spread - that double-counts the cost. Against a 1-3 USD scalp target,
+//  0.30 USD round turn is already 10-30% of gross edge before slippage.
+//  No real traded volume exists on this feed, so the order-flow filter is
+//  inert here regardless of the input setting - see src/70-orderflow.pine.
+// ===========================================================================
+
+// ----- src/00-header.pine ----------------------------------------------
+// =============================================================================
+//  ICT XAUUSD Scalper - v1
+// =============================================================================
+//  This file is a MODULE. Do not paste it into TradingView on its own.
+//  Run `npm run build` and paste dist/strategy.pine instead.
+//
+//  DESIGN CONSTRAINTS baked into this file (all verified against TradingView
+//  docs - see docs/RESEARCH.md for sources):
+//
+//   * v6 evaluates `and`/`or` LAZILY. Every ta.* call is therefore hoisted to
+//     global scope in 20-context.pine and referenced only by variable name.
+//     A ta.* call on the right of an `and` would silently skip bars and
+//     corrupt its own internal series state.
+//   * v6 default margin is 100 (was 0 in v5), so margin_long/short are set
+//     explicitly. Leaving them unset backtests at 1:1 and silently truncates
+//     orders that exceed equity.
+//   * `pyramiding` is set explicitly - the reference manual documents the
+//     default as 0 while the Properties UI shows "1 order", so never rely on it.
+//   * max_bars_back is set explicitly. ICT logic reads history conditionally
+//     off `var` levels, which otherwise throws "Pine cannot determine the
+//     referencing length of series".
+//   * use_bar_magnifier requires Premium or Ultimate. Without it the broker
+//     emulator guesses intrabar path from bar geometry, and when stop and
+//     target both sit inside one bar it frequently picks the favourable order.
+//     For a 1m/5m gold scalper a backtest without this is close to meaningless.
+// =============================================================================
+
+strategy(
+     title                           = "ICT XAUUSD Scalper v1",
+     shorttitle                      = "ICT-XAU-v1",
+     overlay                         = true,
+     initial_capital                 = 10000,
+     currency                        = currency.USD,
+     // Quantity is always computed in-code from risk and passed via qty=.
+     // percent_of_equity sizing behaves badly with gold's contract sizing.
+     default_qty_type                = strategy.fixed,
+     default_qty_value               = 1,
+     pyramiding                      = 0,
+     // ---------------------------------------------------------------------
+     //  COST MODEL - THE MOST IMPORTANT NUMBERS IN THE FILE.
+     //  Transaction cost dominates gold scalping. Most ICT scalping backtests
+     //  that look profitable are net-negative once honestly costed, and the
+     //  habit of leaving commission at zero is what hides it.
+     //
+     //  These four values are SUBSTITUTED AT BUILD TIME from profiles/*.json,
+     //  because Pine requires const values here and will not accept input.*().
+     //  Active profile for this file: Gold CFD (OANDA:XAUUSD and similar) - LIVE / TRADING
+     //  Run `npm run build` to regenerate every profile.
+     // ---------------------------------------------------------------------
+     commission_type                 = strategy.commission.cash_per_contract,
+     commission_value                = 0.15,
+     // slippage is in TICKS and applies to market and stop orders only, never
+     // to limit orders. Everything downstream reads syminfo.mintick at runtime
+     // rather than hardcoding, because gold feeds differ in decimal places.
+     slippage                        = 3,
+     // Require price to trade THROUGH a limit before the emulator fills it,
+     // so limit entries are not filled on an exact wick touch.
+     backtest_fill_limits_assumption = 1,
+     // Honest research defaults: bar-close execution, next-bar-open fills.
+     process_orders_on_close         = false,
+     calc_on_every_tick              = false,
+     use_bar_magnifier               = true,
+     // Also build-time substituted: a gold CFD is leveraged (5.0 = 1:20), a spot
+     // crypto pair is not (100.0 = no leverage).
+     margin_long                     = 5.0,
+     margin_short                    = 5.0,
+     max_bars_back                   = 2000,
+     max_boxes_count                 = 200,
+     max_lines_count                 = 200,
+     max_labels_count                = 200)
+
+// ----- src/10-inputs.pine ----------------------------------------------
+// =============================================================================
+//  10 - INPUTS
+// =============================================================================
+
+// --- Structure ---------------------------------------------------------------
+g_struct = "Market structure"
+i_swingLen = input.int(5, "Swing pivot length", minval = 2, maxval = 50, group = g_struct,
+     tooltip = "Bars either side of a pivot. A pivot cannot be KNOWN until this " +
+               "many bars have elapsed after it, so all signals derived from it " +
+               "are acted on at the DETECTION bar, never backdated to the pivot.")
+
+// DISPLACEMENT QUALITY - now OFF by default, against expectation.
+// The argument for it is sound: a one-tick poke through a swing high is not a
+// change of character, so requiring the break candle's BODY to clear an ATR
+// fraction should raise quality. Local backtesting says otherwise. Turning it
+// OFF raised profit factor 1.44 -> 1.67 AND grew the sample 27 -> 32 trades, and
+// the gain held in BOTH halves of the data. It was filtering out good trades,
+// not bad ones. Kept as an input because the reasoning may hold on another
+// instrument or timeframe - but the default follows the measurement.
+i_requireDisp = input.bool(false, "Require displacement on the break", group = g_struct)
+i_dispBodyAtr = input.float(0.5, "Minimum break body (x ATR)", minval = 0.0, step = 0.1, group = g_struct)
+
+// --- Higher-timeframe bias ---------------------------------------------------
+g_htf = "Higher-timeframe bias"
+i_useHtfBias = input.bool(true, "Require HTF bias agreement", group = g_htf)
+i_htf        = input.timeframe("15", "Bias timeframe", group = g_htf)
+i_htfEmaLen  = input.int(50, "Bias EMA length", minval = 2, group = g_htf)
+
+// --- Sessions ----------------------------------------------------------------
+// ICT killzones are defined in NEW YORK wall-clock time. Passing an explicit
+// "America/New_York" timezone to time() makes US DST transitions correct
+// automatically; hardcoding UTC offsets breaks twice a year, and breaks
+// differently again during the ~3 weeks when US and UK DST are desynced.
+g_sess = "Sessions (New York time)"
+i_useKillzones = input.bool(true, "Trade only inside killzones", group = g_sess)
+i_useLondonKZ  = input.bool(true, "London killzone", group = g_sess)
+i_londonKZ     = input.session("0200-0500", "London window", group = g_sess)
+i_useNyAmKZ    = input.bool(true, "New York AM killzone", group = g_sess)
+// NOTE: the NY AM end time is genuinely disputed between ICT sources
+// (07:00-09:00 per innercircletrader.net, 07:00-10:00 elsewhere). Left as an
+// input rather than hardcoded.
+i_nyAmKZ       = input.session("0700-1000", "New York AM window", group = g_sess)
+
+// The Asian RANGE is a different object from the Asian killzone and is much
+// wider. Every liquidity level derived from it moves when this changes, so it
+// is its own explicit input.
+i_asiaRange = input.session("2000-0200", "Asian range window", group = g_sess)
+
+// XAUUSD has a daily maintenance break and a Sunday open gap. On OANDA the
+// documented week is Sun-Fri 18:05-16:59 New York. Guard a window wider than
+// the documented hole so no setup straddles it.
+i_avoidBreak   = input.bool(true, "Block trades around the daily break", group = g_sess)
+i_breakWindow  = input.session("1655-1815", "Daily break guard", group = g_sess)
+
+// Backtesting on BINANCE:PAXGUSDT means backtesting a 24/7 instrument in order to
+// draw conclusions about one that closes. Weekend PAXG bars are thin, crypto-driven
+// and have no XAUUSD counterpart, so leaving them in inflates the sample with price
+// action you could never have traded. This clips the series to gold's own week:
+// Sunday 18:05 ET through Friday 16:59 ET.
+i_mimicGoldHours = input.bool(true, "Mimic gold trading hours (for 24/7 proxies)", group = g_sess,
+     tooltip = "Only has an effect on a 24/7 symbol such as BINANCE:PAXGUSDT. " +
+               "On a gold CFD the bars already stop at the weekend, so this is a no-op.")
+
+// --- Liquidity ---------------------------------------------------------------
+g_liq = "Liquidity"
+i_sweepLookback = input.int(12, "Bars a sweep stays valid", minval = 1, maxval = 100, group = g_liq,
+     tooltip = "A sweep arms the setup. If structure does not shift within this " +
+               "many bars the sweep is discarded.")
+
+// --- Fair value gaps ---------------------------------------------------------
+g_fvg = "Fair value gap"
+i_fvgMinTicks  = input.int(10, "Minimum FVG size (ticks)", minval = 0, group = g_fvg,
+     tooltip = "Filters noise gaps. In ticks, not 'pips' - gold feeds differ in " +
+               "decimal places, so everything is expressed in syminfo.mintick.")
+i_fvgTtlBars   = input.int(20, "FVG lifetime (bars)", minval = 1, group = g_fvg)
+i_requireContig = input.bool(true, "Require contiguous bars", group = g_fvg,
+     tooltip = "Rejects a 3-bar gap that actually straddles the daily break or " +
+               "the weekend, which otherwise reads as a huge fake FVG.")
+
+// --- Risk --------------------------------------------------------------------
+g_risk = "Risk"
+i_riskPct       = input.float(0.5, "Risk per trade (% equity)", minval = 0.01, maxval = 5.0, step = 0.05, group = g_risk)
+i_rr            = input.float(3.0, "Reward:risk target", minval = 0.2, step = 0.1, group = g_risk,
+     tooltip = "Only used when partial exits are OFF. With partials on, the two " +
+               "targets below are used instead.")
+
+// STOP ANCHOR - one of the two highest-leverage settings in the strategy.
+// The entry is the zone midpoint, so anchoring the stop to the SWEEP low can put
+// 1R far away, which pushes the target out of reach and mechanically lowers the
+// hit rate. "zone" is the tightest and is the default; "widest" is the original
+// v1 behaviour, kept so the two can be compared directly.
+i_stopAnchor    = input.string("zone", "Stop anchor", group = g_risk,
+     options = ["zone", "sweep", "widest"],
+     tooltip = "zone   = just beyond the FVG/IFVG boundary (tightest, closest target)\n" +
+               "sweep  = beyond the swept liquidity (most structural, widest)\n" +
+               "widest = whichever of the two is further away (original v1)")
+i_stopBufAtr    = input.float(0.25, "Stop buffer (x ATR)", minval = 0.0, step = 0.05, group = g_risk)
+// MINIMUM STOP WIDTH. Without this, entryLevel=distal puts the entry exactly ON
+// the zone boundary that the stop anchors to, so 1R collapses to the ATR buffer
+// alone - a noise-width stop with a hugely inflated position size. Measured at
+// 1R = 1.21 versus 2.75 normally. Any result from that configuration is an
+// artifact of the geometry, so the setup is skipped instead.
+i_minStopAtr    = input.float(0.3, "Minimum stop width (x ATR)", minval = 0.0, step = 0.05, group = g_risk,
+     tooltip = "Setups whose stop would be tighter than this are SKIPPED rather " +
+               "than taken at a degenerate size. Calibrated: 0.3 blocks the " +
+               "distal geometry while keeping 30 of 32 trades, and profit factor " +
+               "IMPROVED 1.67 -> 1.90. 0.3-0.35 is a plateau, not a fitted point. " +
+               "Above 0.4 it prunes real setups and destabilises.")
+
+// --- Exit management ---------------------------------------------------------
+// PARTIALS ARE OFF BY DEFAULT, reversing an earlier decision that was WRONG.
+//
+// The original argument: at a low win rate the trades that travel most of the way
+// and then reverse decide the system, so banking half at 1R and moving to
+// breakeven converts them from losses into scratches. That assumed the excursion
+// distribution is smooth. It is not - it is BIMODAL.
+//
+// Measured: 71.9% of trades reach 1R, 43.8% reach 2R, 40.6% reach 3R. Almost
+// nothing dies between 2R and 3R, so a trade clearing 2R nearly always runs to 3R
+// - and taking half off at 1R with a breakeven stop truncates exactly the trades
+// that were about to pay for all the others.
+//
+// Removing partials moved profit factor 0.919 -> 1.44 and held in both halves
+// (1.40 / 1.47). With partials off, i_rr does the work.
+g_exit = "Exit management"
+i_usePartial   = input.bool(false, "Take a partial at the first target", group = g_exit)
+i_partialPct   = input.float(50, "Partial size (% of position)", minval = 1, maxval = 99, step = 5, group = g_exit)
+i_partialR     = input.float(1.0, "First target (R)", minval = 0.2, step = 0.1, group = g_exit)
+i_moveBeAfter  = input.bool(true, "Move stop to breakeven after the partial", group = g_exit)
+// Set from MEASURED MFE, not preference: on the first instrumented run 37.5% of
+// trades reached 2R but only 12.5% reached 3R, so a 3R runner was forfeiting the
+// bulk of the distribution to breakeven stops. Re-read the TARGET GEOMETRY rows
+// after any change to the entry or the stop anchor - both move this number.
+i_runnerR      = input.float(2.0, "Runner target (R)", minval = 0.5, step = 0.1, group = g_exit)
+// RUNNER TRAIL. Your measured avg MFE was 2.13R with a tail past 3R, so a fixed
+// target caps the distribution exactly where the money is. A trail gives up some
+// average exit quality to keep the tail. When trailing is on the runner's fixed
+// limit is REMOVED - capping a trailed runner defeats the purpose.
+i_trailMode = input.string("off", "Runner trail (after partial)", group = g_exit,
+     options = ["off", "atr", "structure"],
+     tooltip = "atr       = ratchet the stop to high - N x ATR (never loosens)\n" +
+               "structure = ratchet the stop to the latest opposite swing level\n" +
+               "Trailing replaces the runner's fixed target with an open-ended run.")
+i_trailAtr  = input.float(1.5, "ATR trail multiple", minval = 0.2, step = 0.1, group = g_exit)
+i_maxBarsInTrade = input.int(0, "Time exit after N bars (0 = off)", minval = 0, group = g_exit,
+     tooltip = "With pyramiding = 0 only one position can be open, so a trade that " +
+               "goes nowhere for hours blocks every setup behind it. A time exit " +
+               "recycles that slot. Off by default so it can be tested in isolation.")
+
+// --- Direction ---------------------------------------------------------------
+// Gold trended hard through 2025-26. If shorts are systematically fading a bull
+// market, disabling them is a one-click improvement - and the funnel already
+// reports long and short separately so the asymmetry is visible.
+i_direction = input.string("both", "Trade direction", group = g_risk,
+     options = ["both", "long only", "short only"])
+// Raised from 8. The counter used to be reset on EVERY bar the setup stayed
+// armed, so the TTL never actually counted down and 8 was meaningless. Now that
+// it measures from the first bar of the setup, it needs a realistic value.
+i_orderTtlBars  = input.int(20, "Cancel unfilled entry after (bars)", minval = 1, group = g_risk)
+
+// WHERE in the zone to rest the limit. The midpoint (consequent encroachment) is
+// the ICT convention, but it only fills if price retraces halfway into the gap.
+// "proximal" rests at the near edge - it fills far more often at a slightly
+// worse price, which is the right trade when fills are the bottleneck.
+i_entryLevel = input.string("mid", "Entry level in zone", group = g_risk,
+     options = ["proximal", "mid", "distal"],
+     tooltip = "proximal = near edge, fills most often\n" +
+               "mid      = consequent encroachment / gap midpoint (ICT default)\n" +
+               "distal   = far edge, best price, fills least often")
+i_maxTradesDay  = input.int(6, "Max entries per day", minval = 1, group = g_risk,
+     tooltip = "Also protects the live alert: TradingView STOPS an alert that " +
+               "fires more than 15 times in 3 minutes, and entry+exit are two " +
+               "order-fill events each.")
+i_cooldownBars  = input.int(5, "Cooldown after a trade (bars)", minval = 0, group = g_risk)
+
+// --- Order flow (see 70-orderflow.pine for why this is off by default) -------
+g_of = "Order flow (experimental)"
+i_useOfFilter = input.bool(false, "Require tick-delta agreement", group = g_of,
+     tooltip = "OFF by default and deliberately so. Spot XAUUSD has NO real " +
+               "traded volume on TradingView - FOREX.COM and TVC CFDs carry no " +
+               "volume at all, and where forex volume exists (OANDA, Capital.com) " +
+               "it is broker TICK COUNT, not contracts. This filter is a proxy " +
+               "built on that tick count. Read 70-orderflow.pine before enabling.")
+i_ofLtf       = input.timeframe("1", "Intrabar timeframe for delta", group = g_of)
+
+// --- Inverse FVG (IFVG) ------------------------------------------------------
+// An FVG that gets violated flips polarity and becomes a zone in the OTHER
+// direction. This is an ADDITIONAL ENTRY TRIGGER, not a filter - it adds setups
+// in the failed-move case the base logic ignores, so it grows the sample rather
+// than shrinking it. That distinction matters: filters cut trade count, and with
+// a marginal edge a smaller sample is worse evidence, not better.
+g_ifvg = "Inverse FVG"
+i_useIfvg     = input.bool(true, "Enable IFVG entries", group = g_ifvg,
+     tooltip = "A bearish FVG that price CLOSES above becomes a bullish support " +
+               "zone (and vice versa). Entry is the flipped zone's midpoint.")
+i_ifvgTtlBars = input.int(30, "IFVG lifetime (bars)", minval = 1, group = g_ifvg)
+
+// --- Higher-timeframe order block / breaker (optional FILTER) ----------------
+// Defaults to OFF deliberately. This is a filter, so it can only reduce trade
+// count - enable it, re-run, and compare against the funnel before keeping it.
+//
+// DEFINITIONS USED HERE (the community genuinely disagrees, so they are stated
+// explicitly rather than left implied):
+//   order block   = the last opposing HTF candle before a displacement candle
+//                   that CLOSES beyond that candle's extreme. Zone = its full
+//                   high-low range.
+//   breaker block = an order block that price has traded THROUGH, then flipped
+//                   polarity - the same idea as an IFVG, one timeframe up.
+g_htfz = "HTF order block (optional)"
+i_htfZoneMode = input.string("off", "HTF zone filter", group = g_htfz,
+     options = ["off", "order block", "breaker block"],
+     tooltip = "Requires the entry price to sit inside an HTF zone. A filter: " +
+               "expect fewer trades. Measure before keeping.")
+i_htfZoneTf  = input.timeframe("60", "HTF zone timeframe", group = g_htfz)
+i_htfZoneTol = input.float(0.25, "Zone tolerance (x ATR)", minval = 0.0, step = 0.05, group = g_htfz)
+
+// --- DXY confirmation --------------------------------------------------------
+// The only filter here that brings genuinely ORTHOGONAL information. Everything
+// else slices the same gold price action; the dollar is a different instrument
+// with a real economic link - gold is priced in USD, so a strengthening dollar
+// is a mechanical headwind. That makes this the most defensible added concept,
+// and it is what SMT divergence is actually for (DXY is a far better partner for
+// gold than silver is).
+g_dxy = "DXY confirmation"
+i_dxyMode = input.string("off", "DXY filter", group = g_dxy,
+     options = ["off", "trend", "smt"],
+     tooltip = "trend = only long gold while the dollar is below its own EMA, " +
+               "only short gold while it is above (inverse correlation).\n" +
+               "smt   = divergence. Gold makes a lower low but the dollar FAILS " +
+               "to make the matching higher high, so the move is unconfirmed and " +
+               "likely a stop run rather than a trend.")
+i_dxySym    = input.symbol("TVC:DXY", "Dollar symbol", group = g_dxy)
+i_dxyEmaLen = input.int(50, "DXY EMA length", minval = 2, group = g_dxy)
+i_smtLen    = input.int(20, "SMT swing lookback (bars)", minval = 3, group = g_dxy)
+
+// --- Volatility regime -------------------------------------------------------
+// ATR against its own 100-bar mean, so it is scale-free. Read the attribution
+// table's "vol regime" row before choosing a side - a reversal setup usually
+// pays in one regime and bleeds in the other, but which is an empirical question.
+g_vol = "Volatility regime"
+i_volRegime = input.string("both", "Trade which regime", group = g_vol,
+     options = ["both", "high only", "low only"],
+     tooltip = "high = ATR above its 100-bar mean (expansion), low = below (chop).")
+
+// --- Filter toggles (for measuring what each gate costs) ---------------------
+// Every restrictive filter is switchable so its cost in trade count can be
+// MEASURED rather than guessed. Turn one off, re-run, read the funnel table.
+g_filt = "Filters"
+i_usePdFilter = input.bool(true, "Require entry in discount/premium", group = g_filt,
+     tooltip = "Tests whether the LIMIT ENTRY PRICE sits in the discount (longs) " +
+               "or premium (shorts) half of the dealing range - the leg from the " +
+               "swept liquidity to the expansion extreme. Not where price is now.")
+i_requireSweep = input.bool(true, "Require a liquidity sweep", group = g_filt)
+i_requireChoch = input.bool(true, "Require a structure shift (CHoCH)", group = g_filt)
+i_requireFvg   = input.bool(true, "Require a fair value gap", group = g_filt,
+     tooltip = "NOTE: a LIVE zone is always required to place an order, because " +
+               "the zone supplies the entry price. Turning this off only relaxes " +
+               "the funnel gate - it cannot make the strategy trade without a " +
+               "zone, and it must never resurrect an expired one.")
+
+// --- Diagnostics -------------------------------------------------------------
+g_diag = "Diagnostics"
+i_showFunnel = input.bool(true, "Show signal funnel table", group = g_diag,
+     tooltip = "Counts how many bars survive each gate across the whole backtest. " +
+               "When a strategy produces too few trades this tells you WHICH " +
+               "condition is killing them instead of guessing.")
+
+// --- Visuals -----------------------------------------------------------------
+g_viz = "Visuals"
+i_showFvg      = input.bool(true, "Draw FVGs", group = g_viz)
+i_showStruct   = input.bool(true, "Draw structure levels", group = g_viz)
+i_showKz       = input.bool(true, "Shade killzones", group = g_viz)
+
+// =============================================================================
+//  SIMPLIFIED ZONE MODEL  (alternative entry model)
+// =============================================================================
+//  A different thesis from the ICT stack above. Instead of requiring a sweep,
+//  a structure shift, a gap and a discount to line up, this waits for price to
+//  reach a FRESH higher-timeframe zone and then asks the oscillators one
+//  question: is this zone going to hold, or break?
+//
+//  Selectable rather than replacing the ICT model, because that model currently
+//  measures PF 1.90 on the exported data and swapping it out untested would
+//  discard the only calibrated result in the project. Run both, compare.
+// =============================================================================
+g_model = "Entry model"
+i_entryModel = input.string("zones", "Entry model", group = g_model,
+     options = ["ict", "zones"],
+     tooltip = "ict   = sweep + CHoCH + FVG + discount (the original stack)\n" +
+               "zones = fresh HTF order block / FVG / IFVG + oscillator confirmation")
+
+// --- Zone sources -------------------------------------------------------------
+// Order blocks come from the SLOWER pair and fair value gaps from the faster one,
+// because an OB is a structural level worth respecting at coarse resolution while
+// a gap is an execution-grade level that goes stale quickly.
+g_zones = "Zones (higher timeframe)"
+i_obTf1  = input.timeframe("60", "Order block TF 1", group = g_zones)
+i_obTf2  = input.timeframe("30", "Order block TF 2", group = g_zones)
+i_fvgTf1 = input.timeframe("60", "FVG / IFVG TF 1", group = g_zones)
+i_fvgTf2 = input.timeframe("15", "FVG / IFVG TF 2", group = g_zones)
+
+// FRESH means untouched. A zone is consumed the first time price trades into it -
+// the reaction that matters is the FIRST test, and a level price has already
+// worked through is not the same object even though it still plots.
+i_freshOnly  = input.bool(true, "Only trade fresh (untouched) zones", group = g_zones)
+i_zoneTtl    = input.int(500, "Zone lifetime (chart bars)", minval = 20, group = g_zones)
+i_maxZones   = input.int(24, "Max tracked zones", minval = 4, maxval = 60, group = g_zones)
+i_zoneMinAtr = input.float(0.15, "Minimum zone height (x ATR)", minval = 0.0, step = 0.05, group = g_zones,
+     tooltip = "Rejects hairline zones that are really just noise.")
+
+// --- Moving averages ----------------------------------------------------------
+g_ema = "EMA ribbon"
+i_emaFast = input.int(4,  "EMA fast", minval = 1, group = g_ema)
+i_emaMid  = input.int(13, "EMA mid",  minval = 1, group = g_ema)
+i_emaSlow = input.int(75, "EMA slow", minval = 2, group = g_ema)
+
+// --- Break vs reverse ---------------------------------------------------------
+// The question this model exists to answer. Price reaching a zone is not a trade;
+// price reaching a zone EXHAUSTED is. Oversold-and-turning says the sellers are
+// spent and the zone should hold. Oversold-and-still-falling says the zone is
+// about to be broken, and that is the trade to skip - not to fade.
+g_osc = "Break vs reverse (RSI + Stochastic)"
+i_rsiLen     = input.int(14, "RSI length", minval = 2, group = g_osc)
+i_rsiOs      = input.int(40, "RSI oversold", minval = 1, maxval = 50, group = g_osc)
+i_rsiOb      = input.int(60, "RSI overbought", minval = 50, maxval = 99, group = g_osc)
+i_stochLen   = input.int(14, "Stochastic length", minval = 2, group = g_osc)
+i_stochK     = input.int(3,  "Stochastic %K smoothing", minval = 1, group = g_osc)
+i_stochD     = input.int(3,  "Stochastic %D smoothing", minval = 1, group = g_osc)
+i_stochOs    = input.int(25, "Stochastic oversold", minval = 1, maxval = 50, group = g_osc)
+i_stochOb    = input.int(75, "Stochastic overbought", minval = 50, maxval = 99, group = g_osc)
+i_minRevScore = input.int(2, "Reversal score needed (0-4)", minval = 0, maxval = 4, group = g_osc,
+     tooltip = "Four independent votes that the zone will HOLD rather than break:\n" +
+               "  1. RSI at its extreme AND turning back\n" +
+               "  2. Stochastic at its extreme AND %K crossing %D\n" +
+               "  3. Price on the correct side of the slow EMA\n" +
+               "  4. Fast EMA on the correct side of the mid EMA\n" +
+               "Higher = stricter, fewer trades. Sweep this before trusting it.")
+
+// --- Zone visuals -------------------------------------------------------------
+i_showZones = input.bool(true, "Highlight zones", group = g_viz)
+
+// --- Alerts -------------------------------------------------------------------
+// Fires on the FIRST touch of a zone, using the same freshness flag the entry
+// model uses - so the alert and the strategy agree on what "touched" means
+// rather than each having their own idea.
+g_alerts = "Alerts"
+i_alertZoneTouch = input.bool(true, "Alert when price touches a zone", group = g_alerts)
+i_alertZoneKinds = input.string("order blocks only", "Which zones alert", group = g_alerts,
+     options = ["order blocks only", "all zones"],
+     tooltip = "Order blocks are the coarse structural levels. Including every FVG " +
+               "and inverse FVG produces far more alerts - and TradingView STOPS " +
+               "an alert that fires more than 15 times in 3 minutes.")
+
+// ----- src/20-context.pine ---------------------------------------------
+// =============================================================================
+//  20 - CONTEXT
+//  Every ta.* and request.* call in the whole strategy lives HERE, at global
+//  scope, assigned to a variable. Nothing below this file may call ta.* inline.
+//
+//  WHY THIS FILE EXISTS: Pine v6 evaluates `and`/`or` lazily. If a ta.* call
+//  sits on the right-hand side of an `and` whose left side is false, the call
+//  is never evaluated on that bar. ta.* functions maintain per-bar internal
+//  state (ta.ema, ta.atr, ta.rsi, ta.pivothigh all do), so skipping bars
+//  silently produces wrong values with no error. The v5->v6 auto-converter
+//  does not catch this. Hoisting is the only reliable fix.
+// =============================================================================
+
+// --- Instrument facts, read at runtime rather than hardcoded -----------------
+// XAUUSD feeds disagree on decimal places (2 vs 3), and every stop distance,
+// slippage figure and "minimum gap size" below is expressed in mintick so the
+// strategy behaves identically on OANDA:XAUUSD, CAPITALCOM:GOLD, etc.
+float tick = syminfo.mintick
+
+// --- Venue awareness ---------------------------------------------------------
+// The same source is built for two venues: a gold CFD (traded) and
+// BINANCE:PAXGUSDT (backtest proxy, real order-book volume). Rather than trust
+// the operator to match profile to chart, detect the venue at runtime.
+bool isCrypto = syminfo.type == "crypto"
+
+// Does this feed carry real traded volume? Probed, never assumed. A gold CFD
+// reports either nothing at all (FOREX.COM, TVC) or the broker's TICK COUNT
+// (OANDA, Capital.com) - never contracts. An exchange order book reports real
+// size. Averaged over 50 bars so a single missing bar does not flip the answer.
+float volAvg50 = ta.sma(nz(volume), 50)
+bool  hasVolume = volAvg50 > 0
+
+// --- Volatility --------------------------------------------------------------
+float atr14 = ta.atr(14)
+
+// Volatility REGIME, not level. A reversal setup behaves differently in quiet
+// chop than in an expansion phase, and the absolute ATR is useless for telling
+// them apart because gold's ATR drifts with price. Comparing ATR to its own
+// 100-bar mean is scale-free and costs one parameter.
+float atrAvg100 = ta.sma(atr14, 100)
+bool  hiVol = not na(atrAvg100) and atr14 > atrAvg100
+
+// --- Pivots ------------------------------------------------------------------
+// ta.pivothigh(l, r) cannot confirm a pivot until r bars have elapsed. The
+// value returned on THIS bar describes the bar r bars ago. We therefore act on
+// the detection bar and never claim the signal was available at the pivot.
+float pivotHi = ta.pivothigh(high, i_swingLen, i_swingLen)
+float pivotLo = ta.pivotlow(low,  i_swingLen, i_swingLen)
+
+// --- Higher-timeframe bias ---------------------------------------------------
+// NON-REPAINTING HTF PATTERN. The expression is offset [1] INSIDE the request
+// and lookahead is ON. Together these always return the last CONFIRMED higher
+// timeframe value, identically on historical and realtime bars.
+//
+// Using lookahead_on WITHOUT the [1] offset leaks future data and manufactures
+// a spectacular fake edge. Using neither means the value updates on the still
+// forming HTF bar, so the bias flips mid-bar and live will not match history.
+// This is the single most common way an MTF strategy ships broken.
+float htfCloseConf = request.security(syminfo.tickerid, i_htf, close[1],                  lookahead = barmerge.lookahead_on)
+float htfEmaConf   = request.security(syminfo.tickerid, i_htf, ta.ema(close, i_htfEmaLen)[1], lookahead = barmerge.lookahead_on)
+
+// Tri-state as INT, never bool: in v6 a bool can no longer be na, so the old
+// v5 three-state `bool x = na` idiom is a compile error waiting to happen.
+int htfBias = 0
+if not na(htfCloseConf) and not na(htfEmaConf)
+    htfBias := htfCloseConf > htfEmaConf ? 1 : htfCloseConf < htfEmaConf ? -1 : 0
+
+// --- Higher-timeframe candles for the optional order-block zone --------------
+// Fetched as ONE request returning a tuple rather than nine separate calls: the
+// per-script budget is 40 unique request.*() calls but 127 combined tuple
+// elements, so tuples are far cheaper. Every element carries the [1]/[2] offset
+// and lookahead_on, so these are always the last CONFIRMED HTF candles.
+//
+// hz*1 = most recently closed HTF bar, hz*2 = the one before it.
+[hzO1, hzH1, hzL1, hzC1, hzO2, hzH2, hzL2, hzC2, hzTime] = request.security(
+     syminfo.tickerid, i_htfZoneTf,
+     [open[1], high[1], low[1], close[1], open[2], high[2], low[2], close[2], time[1]],
+     lookahead = barmerge.lookahead_on)
+
+// Detect an HTF bar rollover from its TIMESTAMP, not from a price change - two
+// consecutive HTF bars can share a close, which would silently skip a zone.
+bool htfNewBar = not na(hzTime) and hzTime != hzTime[1]
+
+// --- Break-candle body, for the displacement test ---------------------------
+float bodySize = math.abs(close - open)
+
+// --- DXY confirmation --------------------------------------------------------
+// Gold is priced in dollars, so a strengthening dollar is a mechanical headwind.
+// This is the one input in the whole strategy that is not derived from gold's own
+// price action, which is precisely why it can add information rather than just
+// re-slicing the same series.
+//
+// Requested on the CHART timeframe so the bars align one-for-one, and with the
+// [1] + lookahead_on pattern so it cannot repaint. Six tuple elements, one
+// request slot.
+[dxyC, dxyEma, dxyHH, dxyLL, dxyHHPrev, dxyLLPrev] = request.security(
+     i_dxySym, timeframe.period,
+     [close[1],
+      ta.ema(close, i_dxyEmaLen)[1],
+      ta.highest(high, i_smtLen)[1],
+      ta.lowest(low, i_smtLen)[1],
+      ta.highest(high, i_smtLen)[1 + i_smtLen],
+      ta.lowest(low, i_smtLen)[1 + i_smtLen]],
+     lookahead = barmerge.lookahead_on)
+
+// Dollar direction: 1 = strong (headwind for gold), -1 = weak (tailwind).
+int dxyBias = 0
+if not na(dxyC) and not na(dxyEma)
+    dxyBias := dxyC > dxyEma ? 1 : dxyC < dxyEma ? -1 : 0
+
+// Gold's own extremes over the same windows, for the SMT comparison.
+float goldHH     = ta.highest(high, i_smtLen)
+float goldLL     = ta.lowest(low, i_smtLen)
+float goldHHPrev = ta.highest(high, i_smtLen)[i_smtLen]
+float goldLLPrev = ta.lowest(low, i_smtLen)[i_smtLen]
+
+// SMT divergence, adjusted for the INVERSE correlation. Gold and the dollar
+// normally mirror each other, so gold taking out a low "should" coincide with the
+// dollar taking out a high. When gold makes the lower low and the dollar does NOT
+// make the matching higher high, the move is unconfirmed - typically a stop run
+// rather than a genuine trend leg, which is exactly the bullish case.
+bool goldMadeLL = not na(goldLLPrev) and goldLL < goldLLPrev
+bool goldMadeHH = not na(goldHHPrev) and goldHH > goldHHPrev
+bool dxyMadeHH  = not na(dxyHHPrev)  and not na(dxyHH) and dxyHH > dxyHHPrev
+bool dxyMadeLL  = not na(dxyLLPrev)  and not na(dxyLL) and dxyLL < dxyLLPrev
+
+bool smtBull = goldMadeLL and not dxyMadeHH
+bool smtBear = goldMadeHH and not dxyMadeLL
+
+// --- Bar contiguity ---------------------------------------------------------
+// Used to reject 3-bar patterns that actually straddle the daily maintenance
+// break or the weekend gap. Written as a float multiply rather than an integer
+// division because in v6 `a / 2` on const ints now yields a fraction, and
+// silent arithmetic changes in guard code are hard to spot.
+int   tfMs     = timeframe.in_seconds(timeframe.period) * 1000
+float maxGap3  = tfMs * 2.5
+bool  contig3  = not na(time[2]) and (time - time[2]) <= maxGap3
+
+// --- EMA ribbon + oscillators (simplified zone model) ------------------------
+// Hoisted here like everything else: every one of these is a ta.* call carrying
+// per-bar state, and v6's lazy and/or would silently starve them if they were
+// evaluated inside a condition.
+float emaFast = ta.ema(close, i_emaFast)
+float emaMid  = ta.ema(close, i_emaMid)
+float emaSlow = ta.ema(close, i_emaSlow)
+
+float rsiV = ta.rsi(close, i_rsiLen)
+// ta.stoch returns the raw %K; both smoothings are applied explicitly so the
+// periods mean what the inputs say they mean.
+float stochRaw = ta.stoch(close, high, low, i_stochLen)
+float stochK   = ta.sma(stochRaw, i_stochK)
+float stochD   = ta.sma(stochK, i_stochD)
+
+// --- Higher-timeframe candles for the zone model ------------------------------
+// Three confirmed bars per timeframe, because a 3-bar FVG needs all three and an
+// order block needs the displacement candle plus the one before it. Each element
+// carries its own [n] offset and lookahead_on, so these are always CLOSED bars -
+// reading a forming HTF candle here would repaint every zone on the chart.
+//
+// 13 elements per timeframe, 3 timeframes = 39 of the 127 tuple-element budget,
+// in 3 of the 40 request slots.
+zoneTfBars(simple string tf) =>
+    request.security(syminfo.tickerid, tf,
+         [open[1], high[1], low[1], close[1],
+          open[2], high[2], low[2], close[2],
+          open[3], high[3], low[3], close[3],
+          time[1]],
+         lookahead = barmerge.lookahead_on)
+
+[obA_o1, obA_h1, obA_l1, obA_c1, obA_o2, obA_h2, obA_l2, obA_c2, obA_o3, obA_h3, obA_l3, obA_c3, obA_t] = zoneTfBars(i_obTf1)
+[obB_o1, obB_h1, obB_l1, obB_c1, obB_o2, obB_h2, obB_l2, obB_c2, obB_o3, obB_h3, obB_l3, obB_c3, obB_t] = zoneTfBars(i_obTf2)
+[fvA_o1, fvA_h1, fvA_l1, fvA_c1, fvA_o2, fvA_h2, fvA_l2, fvA_c2, fvA_o3, fvA_h3, fvA_l3, fvA_c3, fvA_t] = zoneTfBars(i_fvgTf2)
+
+// Rollover detected from the TIMESTAMP. Two consecutive HTF candles can share a
+// close, and a price-change test would silently skip those zones entirely.
+bool obA_new = not na(obA_t) and obA_t != obA_t[1]
+bool obB_new = not na(obB_t) and obB_t != obB_t[1]
+bool fvA_new = not na(fvA_t) and fvA_t != fvA_t[1]
+
+// ----- src/30-sessions.pine --------------------------------------------
+// =============================================================================
+//  30 - SESSIONS
+//  time(timeframe, session, timezone) returns the bar's timestamp when the bar
+//  falls inside the session and na otherwise. Passing the timezone explicitly
+//  is what makes DST correct - the alternative (hardcoded UTC offsets) breaks
+//  at every US transition and stays broken through the weeks when US and UK
+//  DST are out of step.
+// =============================================================================
+
+bool inLondonKz = not na(time(timeframe.period, i_londonKZ, "America/New_York"))
+bool inNyAmKz   = not na(time(timeframe.period, i_nyAmKZ,   "America/New_York"))
+bool inAsia     = not na(time(timeframe.period, i_asiaRange, "America/New_York"))
+bool inBreak    = not na(time(timeframe.period, i_breakWindow, "America/New_York"))
+
+// --- Gold trading week, for 24/7 proxies -------------------------------------
+// Gold runs Sunday 18:05 ET -> Friday 16:59 ET (OANDA's published XAU/USD hours).
+// PAXGUSDT never closes, so when using it as a research proxy we clip to that
+// window; otherwise weekend crypto bars enter a sample meant to describe XAUUSD.
+int nyDow  = dayofweek(time, "America/New_York")
+int nyHour = hour(time, "America/New_York")
+int nyMin  = minute(time, "America/New_York")
+int nyMins = nyHour * 60 + nyMin
+
+bool goldClosed = nyDow == dayofweek.saturday
+     or (nyDow == dayofweek.friday and nyMins >= 17 * 60)
+     or (nyDow == dayofweek.sunday and nyMins < 18 * 60 + 5)
+
+// Operands are all plain bools/ints computed above, so lazy and/or is harmless here.
+bool kzOk = not i_useKillzones or (i_useLondonKZ and inLondonKz) or (i_useNyAmKZ and inNyAmKz)
+bool breakOk = not i_avoidBreak or not inBreak
+bool weekOk  = not i_mimicGoldHours or not goldClosed
+
+// --- Asian range extremes ----------------------------------------------------
+// These are the liquidity pools the London and New York sessions most often
+// run. Tracked as running high/low across the window, reset on the first bar
+// of each new window.
+var float asiaHi = na
+var float asiaLo = na
+var float asiaHiFinal = na
+var float asiaLoFinal = na
+
+bool asiaOpen  = inAsia and not inAsia[1]
+bool asiaClose = not inAsia and inAsia[1]
+
+if asiaOpen
+    asiaHi := high
+    asiaLo := low
+else if inAsia
+    asiaHi := math.max(nz(asiaHi, high), high)
+    asiaLo := math.min(nz(asiaLo, low),  low)
+
+// Freeze the completed range so the session's levels stay stable for the day.
+if asiaClose
+    asiaHiFinal := asiaHi
+    asiaLoFinal := asiaLo
+
+// --- Daily trade counter -----------------------------------------------------
+// Reset on the session date change rather than on UTC midnight, because gold's
+// trading day rolls at the New York break, not at 00:00 UTC.
+var int tradesToday = 0
+bool newDay = ta.change(time("D")) != 0
+if newDay
+    tradesToday := 0
+
+// ----- src/40-structure.pine -------------------------------------------
+// =============================================================================
+//  40 - MARKET STRUCTURE (BOS / CHoCH) + PREMIUM/DISCOUNT
+// =============================================================================
+//  THE BUG THIS FILE EXISTS TO AVOID
+//
+//  The obvious implementation is:
+//      bosUp = ta.crossover(close, lastSwingHigh)
+//
+//  That is wrong, and wrong in a way that looks fine on a chart. ta.crossover
+//  is defined as `a[1] <= b[1] and a > b`. lastSwingHigh is a MUTATING var.
+//  The instant a NEW swing high is registered at a level BELOW the current
+//  close, b drops beneath a with zero price movement, and crossover fires a
+//  fabricated break on that bar. On gold with a short pivot length this fires
+//  constantly and inflates every backtest built on it.
+//
+//  The fix is an explicit one-shot LATCH, tested BEFORE the level is updated:
+//    - a level can only be broken once (`highBroken` guards it),
+//    - the guard resets only when a genuinely new pivot is registered,
+//    - the break test is sequenced ahead of the level update within the bar.
+// =============================================================================
+
+var float lastSwingHi = na
+var float lastSwingLo = na
+var int   lastSwingHiBar = na
+var int   lastSwingLoBar = na
+var bool  hiBroken = true
+var bool  loBroken = true
+
+// --- 1. Test the break against the level as it stood coming into this bar ----
+bool bosUp   = not hiBroken and not na(lastSwingHi) and close > lastSwingHi
+bool bosDown = not loBroken and not na(lastSwingLo) and close < lastSwingLo
+
+// --- 2. Classify against the PREVAILING trend, before trend is updated -------
+// `trend` is a var, so reading it here yields last bar's value.
+//
+// DISPLACEMENT: the break candle must show real intent. Body against ATR, not
+// range - a long wick with a small body is indecision, and a one-tick poke
+// through a swing high is not a change of character. bodySize and atr14 are both
+// hoisted in 20-context, so lazy and/or cannot starve them here.
+var int trend = 0
+bool dispOk = not i_requireDisp or bodySize >= atr14 * i_dispBodyAtr
+
+bool chochUp   = bosUp   and trend == -1 and dispOk
+bool chochDown = bosDown and trend ==  1 and dispOk
+
+// --- 3. Latch the break ------------------------------------------------------
+if bosUp
+    hiBroken := true
+    trend    := 1
+if bosDown
+    loBroken := true
+    trend    := -1
+
+// --- 4. Only now register any newly confirmed pivot --------------------------
+// bar_index - i_swingLen is where the pivot actually happened. It is recorded
+// for drawing and for stop placement, but the SIGNAL is owned by this bar.
+if not na(pivotHi)
+    lastSwingHi    := pivotHi
+    lastSwingHiBar := bar_index - i_swingLen
+    hiBroken       := false
+if not na(pivotLo)
+    lastSwingLo    := pivotLo
+    lastSwingLoBar := bar_index - i_swingLen
+    loBroken       := false
+
+// --- Premium / discount ------------------------------------------------------
+// A zero-parameter filter: the dealing range is simply the current swing range,
+// and equilibrium is its midpoint. Buying only in discount and selling only in
+// premium is the cheapest useful ICT filter there is - nothing to overfit.
+float rangeHi = lastSwingHi
+float rangeLo = lastSwingLo
+float equilib = na(rangeHi) or na(rangeLo) ? na : (rangeHi + rangeLo) / 2.0
+bool  inDiscount = not na(equilib) and close < equilib
+bool  inPremium  = not na(equilib) and close > equilib
+
+// ----- src/50-liquidity.pine -------------------------------------------
+// =============================================================================
+//  50 - LIQUIDITY SWEEPS (stop hunt / turtle soup)
+//
+//  A sweep is deliberately kept SEPARABLE from a break: the break test in
+//  40-structure uses CLOSE, so "price closed through the level" (BOS) and
+//  "price wicked through the level and closed back" (sweep) are mutually
+//  exclusive events on the same bar. Using highs/lows for both would conflate
+//  them and the strategy could never tell a reversal from a continuation.
+// =============================================================================
+
+// Sellside liquidity taken: wick below the swing low, close back above it.
+bool sweepLo = not na(lastSwingLo) and low  < lastSwingLo and close > lastSwingLo
+// Buyside liquidity taken: wick above the swing high, close back below it.
+bool sweepHi = not na(lastSwingHi) and high > lastSwingHi and close < lastSwingHi
+
+// Asian-range sweeps are tracked separately - running the Asian high or low is
+// the classic London/NY opening move and is a stronger signal than an ordinary
+// swing sweep.
+bool sweepAsiaLo = not na(asiaLoFinal) and low  < asiaLoFinal and close > asiaLoFinal
+bool sweepAsiaHi = not na(asiaHiFinal) and high > asiaHiFinal and close < asiaHiFinal
+
+bool sweptLow  = sweepLo or sweepAsiaLo
+bool sweptHigh = sweepHi or sweepAsiaHi
+
+// --- Arm the setup for a bounded window -------------------------------------
+// A sweep alone is not a trade. It arms the setup; structure then has
+// i_sweepLookback bars to shift, otherwise the sweep is discarded.
+var int  barsSinceSweepLo = 100000
+var int  barsSinceSweepHi = 100000
+var float sweepLoPrice = na
+var float sweepHiPrice = na
+
+barsSinceSweepLo := sweptLow  ? 0 : barsSinceSweepLo + 1
+barsSinceSweepHi := sweptHigh ? 0 : barsSinceSweepHi + 1
+
+// Remember WHICH pool was taken, so performance can later be attributed to
+// Asian-range sweeps versus ordinary swing sweeps. They are different setups
+// and there is no reason to assume they perform alike.
+var bool sweepLoWasAsia = false
+var bool sweepHiWasAsia = false
+
+if sweptLow
+    sweepLoPrice    := low
+    sweepLoWasAsia  := sweepAsiaLo
+if sweptHigh
+    sweepHiPrice    := high
+    sweepHiWasAsia  := sweepAsiaHi
+
+bool sweepLoArmed = barsSinceSweepLo <= i_sweepLookback
+bool sweepHiArmed = barsSinceSweepHi <= i_sweepLookback
+
+// ----- src/55-dealingrange.pine ----------------------------------------
+// =============================================================================
+//  55 - DEALING RANGE (premium / discount, done properly)
+// =============================================================================
+//  WHY THIS FILE REPLACED THE ORIGINAL PREMIUM/DISCOUNT FILTER
+//
+//  v1 measured premium/discount against the CURRENT swing range:
+//      rangeHi = lastSwingHi ; inDiscount = close < midpoint(rangeHi, rangeLo)
+//
+//  That is self-defeating. A bullish CHoCH is DEFINED as close > lastSwingHi, so
+//  at the moment of the shift price sits ABOVE the range high - i.e. in premium
+//  by construction. Requiring `chochUpArmed and inDiscount` therefore demanded
+//  two nearly mutually exclusive things, and the strategy produced ~4 trades in
+//  two years. The win rate was never the problem; the funnel was.
+//
+//  THE CORRECT CONSTRUCTION: a dealing range is the leg being retraced. For a
+//  long it runs from the LOW THAT TOOK LIQUIDITY (the sweep low) up to the
+//  highest high made since the structure shift. Discount is the lower half of
+//  THAT range. This is well defined from the CHoCH bar onward - it needs no new
+//  pivot to confirm - and it is what practitioners actually mean.
+//
+//  Second correction: the filter now tests the ENTRY PRICE, not the current
+//  close. We are placing a resting limit order at the FVG midpoint, so the
+//  question is whether that ORDER sits in discount. Where price happens to be
+//  when the signal forms is irrelevant to the fill.
+// =============================================================================
+
+// --- Bullish dealing range: swept low -> expansion high ----------------------
+var float dlLo  = na
+var float dlHi  = na
+var int   dlBar = na
+
+if chochUp
+    // Anchor to the liquidity that was taken. Fall back to the local low if the
+    // shift somehow arrives without a recorded sweep.
+    dlLo  := nz(sweepLoPrice, low)
+    dlHi  := high
+    dlBar := bar_index
+else if not na(dlHi)
+    dlHi := math.max(dlHi, high)
+
+float dlEq = na(dlHi) or na(dlLo) ? na : (dlHi + dlLo) / 2.0
+
+// --- Bearish dealing range: swept high -> expansion low ----------------------
+var float dsHi  = na
+var float dsLo  = na
+var int   dsBar = na
+
+if chochDown
+    dsHi  := nz(sweepHiPrice, high)
+    dsLo  := low
+    dsBar := bar_index
+else if not na(dsLo)
+    dsLo := math.min(dsLo, low)
+
+float dsEq = na(dsHi) or na(dsLo) ? na : (dsHi + dsLo) / 2.0
+
+// ----- src/60-fvg.pine -------------------------------------------------
+// =============================================================================
+//  60 - FAIR VALUE GAPS
+//
+//  Classic 3-bar imbalance. For a BULLISH FVG the gap is the space between
+//  bar[2]'s high and bar[0]'s low - price skipped that band entirely, leaving
+//  an inefficiency. The middle bar must itself be the displacement candle,
+//  which is what distinguishes a real FVG from an incidental one-bar gap.
+//
+//  CE (consequent encroachment) = the gap midpoint. This is the entry price:
+//  ICT treats the midpoint, not the far edge, as the level price is expected
+//  to respect. Using the far edge gets a better fill on paper and misses most
+//  of the trades in practice.
+//
+//  Deliberately NOT modelled in v1: volume imbalance and opening gap (both are
+//  distinct objects from an FVG), and inverse FVG (IFVG). Held back to keep the
+//  confluence set small enough not to overfit.
+// =============================================================================
+
+float gapUpSize = low - high[2]
+float gapDnSize = low[2] - high
+
+bool fvgUpRaw = gapUpSize > 0 and close[1] > open[1]
+bool fvgDnRaw = gapDnSize > 0 and close[1] < open[1]
+
+bool sizeOkUp = gapUpSize >= i_fvgMinTicks * tick
+bool sizeOkDn = gapDnSize >= i_fvgMinTicks * tick
+bool contigOk = not i_requireContig or contig3
+
+bool newFvgUp = fvgUpRaw and sizeOkUp and contigOk
+bool newFvgDn = fvgDnRaw and sizeOkDn and contigOk
+
+// --- Track the most recent live gap in each direction ------------------------
+var float fvgUpTop = na
+var float fvgUpBot = na
+var float fvgUpCe  = na
+var int   fvgUpBar = na
+var bool  fvgUpLive = false
+
+var float fvgDnTop = na
+var float fvgDnBot = na
+var float fvgDnCe  = na
+var int   fvgDnBar = na
+var bool  fvgDnLive = false
+
+if newFvgUp
+    fvgUpBot  := high[2]
+    fvgUpTop  := low
+    fvgUpCe   := (high[2] + low) / 2.0
+    fvgUpBar  := bar_index
+    fvgUpLive := true
+
+if newFvgDn
+    fvgDnTop  := low[2]
+    fvgDnBot  := high
+    fvgDnCe   := (low[2] + high) / 2.0
+    fvgDnBar  := bar_index
+    fvgDnLive := true
+
+// --- Inverse FVG state -------------------------------------------------------
+// A violated FVG is not merely dead - it flips polarity. A bearish gap that
+// price closes ABOVE becomes bullish support; a bullish gap closed BELOW becomes
+// bearish resistance. The zone keeps the original gap's boundaries.
+var float ifvgUpTop = na
+var float ifvgUpBot = na
+var float ifvgUpCe  = na
+var int   ifvgUpBar = na
+var bool  ifvgUpLive = false
+
+var float ifvgDnTop = na
+var float ifvgDnBot = na
+var float ifvgDnCe  = na
+var int   ifvgDnBar = na
+var bool  ifvgDnLive = false
+
+// --- Invalidate, distinguishing VIOLATION from EXPIRY ------------------------
+// The two outcomes are deliberately separate branches. A gap that is traded
+// through has been rejected by the market and becomes an inverse zone; a gap
+// that simply ages out carries no such information and is discarded. Collapsing
+// both into one condition - as the first version did - throws away every IFVG.
+if fvgUpLive and not na(fvgUpBot)
+    if close < fvgUpBot
+        // Bullish gap violated downward -> bearish IFVG (resistance).
+        ifvgDnTop  := fvgUpTop
+        ifvgDnBot  := fvgUpBot
+        ifvgDnCe   := (fvgUpTop + fvgUpBot) / 2.0
+        ifvgDnBar  := bar_index
+        ifvgDnLive := true
+        fvgUpLive  := false
+    else if bar_index - fvgUpBar > i_fvgTtlBars
+        fvgUpLive := false
+
+if fvgDnLive and not na(fvgDnTop)
+    if close > fvgDnTop
+        // Bearish gap violated upward -> bullish IFVG (support).
+        ifvgUpTop  := fvgDnTop
+        ifvgUpBot  := fvgDnBot
+        ifvgUpCe   := (fvgDnTop + fvgDnBot) / 2.0
+        ifvgUpBar  := bar_index
+        ifvgUpLive := true
+        fvgDnLive  := false
+    else if bar_index - fvgDnBar > i_fvgTtlBars
+        fvgDnLive := false
+
+// An IFVG dies if price closes back through it the other way, or on age.
+if ifvgUpLive and not na(ifvgUpBot)
+    if close < ifvgUpBot or bar_index - ifvgUpBar > i_ifvgTtlBars
+        ifvgUpLive := false
+
+if ifvgDnLive and not na(ifvgDnTop)
+    if close > ifvgDnTop or bar_index - ifvgDnBar > i_ifvgTtlBars
+        ifvgDnLive := false
+
+// ----- src/65-htfzone.pine ---------------------------------------------
+// =============================================================================
+//  65 - HIGHER-TIMEFRAME ORDER BLOCK / BREAKER BLOCK  (optional filter)
+// =============================================================================
+//  Built from the confirmed HTF candles fetched in 20-context.pine. Default
+//  timeframe is 60 minutes while the strategy trades 5m, so a zone here is a
+//  coarse structural level the 5m entry must respect.
+//
+//  DEFINITIONS - stated explicitly because the community genuinely disagrees and
+//  a silent choice here would be untestable:
+//
+//   ORDER BLOCK (bullish): the last BEARISH HTF candle before a BULLISH candle
+//   that CLOSES ABOVE that bearish candle's high. Requiring a close beyond the
+//   extreme is the displacement test - it is unambiguous and, unlike an ATR
+//   multiple, adds no parameter to fit.
+//   Zone = the origin candle's full high-low range.
+//
+//   BREAKER BLOCK (bullish): a BEARISH order block that price has closed ABOVE,
+//   flipping polarity into support. This is the same mechanic as an inverse FVG,
+//   one timeframe up. Other sources define breakers via the sweep that preceded
+//   the displacement instead; that variant is NOT implemented here.
+//
+//  Both are FILTERS, so both can only reduce trade count. Default is off.
+// =============================================================================
+
+// --- Order blocks ------------------------------------------------------------
+var float obUpLo = na
+var float obUpHi = na
+var bool  obUpLive = false
+
+var float obDnLo = na
+var float obDnHi = na
+var bool  obDnLive = false
+
+// Only evaluate on an HTF rollover - otherwise the same candle pair would
+// re-register the zone on every 5m bar inside the HTF bar.
+bool obUpNew = htfNewBar and not na(hzC2) and hzC2 < hzO2 and hzC1 > hzO1 and hzC1 > hzH2
+bool obDnNew = htfNewBar and not na(hzC2) and hzC2 > hzO2 and hzC1 < hzO1 and hzC1 < hzL2
+
+if obUpNew
+    obUpLo   := hzL2
+    obUpHi   := hzH2
+    obUpLive := true
+
+if obDnNew
+    obDnLo   := hzL2
+    obDnHi   := hzH2
+    obDnLive := true
+
+// --- Breaker blocks: an order block that failed and flipped -------------------
+var float brUpLo = na
+var float brUpHi = na
+var bool  brUpLive = false
+
+var float brDnLo = na
+var float brDnHi = na
+var bool  brDnLive = false
+
+// A bearish OB closed through to the upside becomes bullish support.
+if obDnLive and not na(obDnHi) and close > obDnHi
+    brUpLo   := obDnLo
+    brUpHi   := obDnHi
+    brUpLive := true
+    obDnLive := false
+
+// A bullish OB closed through to the downside becomes bearish resistance.
+if obUpLive and not na(obUpLo) and close < obUpLo
+    brDnLo   := obUpLo
+    brDnHi   := obUpHi
+    brDnLive := true
+    obUpLive := false
+
+// A breaker dies once price closes back through it the other way.
+if brUpLive and not na(brUpLo) and close < brUpLo
+    brUpLive := false
+if brDnLive and not na(brDnHi) and close > brDnHi
+    brDnLive := false
+
+// --- Active zone for the selected mode ---------------------------------------
+// Resolved here so 90-entries only has to ask "is my entry price inside it?".
+float zoneTol = atr14 * i_htfZoneTol
+
+bool  zoneOff = i_htfZoneMode == "off"
+bool  zoneIsOb = i_htfZoneMode == "order block"
+
+float zUpLo = zoneIsOb ? obUpLo : brUpLo
+float zUpHi = zoneIsOb ? obUpHi : brUpHi
+bool  zUpLive = zoneIsOb ? obUpLive : brUpLive
+
+float zDnLo = zoneIsOb ? obDnLo : brDnLo
+float zDnHi = zoneIsOb ? obDnHi : brDnHi
+bool  zDnLive = zoneIsOb ? obDnLive : brDnLive
+
+// ----- src/68-zonemodel.pine -------------------------------------------
+// =============================================================================
+//  68 - FRESH HIGHER-TIMEFRAME ZONES  (order blocks, FVGs, inverse FVGs)
+// =============================================================================
+//  Zones are tracked as OBJECTS in one registry rather than as a handful of
+//  scalar vars, because "only fresh" is a per-zone property that the earlier
+//  approach could not express - keeping just the most recent FVG in a var has no
+//  room for a touched flag. That design also produced a real bug: the scalars
+//  were never cleared, so a dead level stayed readable and got traded.
+//
+//  FRESH means UNTOUCHED. A zone is consumed the first time price trades into
+//  it. This is the whole premise of the model: the reaction that matters is the
+//  FIRST test of a level, and a zone price has already worked through is not the
+//  same object even though it still plots on the chart.
+//
+//  DEFINITIONS, stated because the community disagrees:
+//    order block  = the last opposing HTF candle before a candle that CLOSES
+//                   beyond its extreme. Zone = that candle full high-low range.
+//    FVG          = 3-bar imbalance; the untraded band between bar 3 extreme and
+//                   bar 1 opposite extreme, with bar 2 as the displacement.
+//    inverse FVG  = an FVG price has CLOSED through, flipping polarity.
+// =============================================================================
+
+type Zone
+    float top
+    float bot
+    int   born
+    bool  bull
+    bool  fresh
+    int   kind      // 0 = order block, 1 = FVG, 2 = inverse FVG
+    int   tfm       // source timeframe in minutes
+    box   bx
+
+var array<Zone> zones = array.new<Zone>()
+
+// --- Registration -------------------------------------------------------------
+// One place where zones are born, so the size floor, the cap and the drawing all
+// stay consistent no matter which timeframe or pattern produced the zone.
+addZone(float top, float bot, bool bull, int kind, int tfm) =>
+    float height = top - bot
+    if height > 0 and height >= atr14 * i_zoneMinAtr
+        color c = bull ? color.teal : color.maroon
+        box bx = na
+        if i_showZones
+            bx := box.new(bar_index, top, bar_index + 1, bot,
+                 border_color = color.new(c, 20), bgcolor = color.new(c, 90),
+                 border_width = 1)
+        array.push(zones, Zone.new(top, bot, bar_index, bull, true, kind, tfm, bx))
+        // Cap from the OLD end so the newest zones always survive.
+        if array.size(zones) > i_maxZones
+            Zone dead = array.shift(zones)
+            if not na(dead.bx)
+                box.delete(dead.bx)
+
+// --- Detection on a confirmed higher-timeframe bar ----------------------------
+// Takes the three most recently CLOSED HTF candles, and runs only on an HTF
+// rollover - otherwise the same candle triplet would re-register its zone on
+// every chart bar inside that HTF candle.
+scanTf(bool isNew, float o1, float h1, float l1, float c1, float o2, float h2, float l2, float c2, float h3, float l3, int tfm, bool wantOb, bool wantFvg) =>
+    if isNew and not na(c2) and not na(h3)
+        if wantOb
+            // Bullish: bar 2 bearish, bar 1 bullish and CLOSING above bar 2 high.
+            // A close beyond the extreme is the displacement test - unambiguous,
+            // and unlike an ATR multiple it adds no parameter to fit.
+            if c2 < o2 and c1 > o1 and c1 > h2
+                addZone(h2, l2, true, 0, tfm)
+            if c2 > o2 and c1 < o1 and c1 < l2
+                addZone(h2, l2, false, 0, tfm)
+        if wantFvg
+            // Bars are (3, 2, 1) oldest to newest. A bullish gap is bar 1 low
+            // sitting above bar 3 high, with bar 2 as the displacement between.
+            if l1 > h3 and c2 > o2
+                addZone(l1, h3, true, 1, tfm)
+            if l3 > h1 and c2 < o2
+                addZone(l3, h1, false, 1, tfm)
+
+scanTf(obA_new, obA_o1, obA_h1, obA_l1, obA_c1, obA_o2, obA_h2, obA_l2, obA_c2, obA_h3, obA_l3, 60, true,  true)
+scanTf(obB_new, obB_o1, obB_h1, obB_l1, obB_c1, obB_o2, obB_h2, obB_l2, obB_c2, obB_h3, obB_l3, 30, true,  false)
+scanTf(fvA_new, fvA_o1, fvA_h1, fvA_l1, fvA_c1, fvA_o2, fvA_h2, fvA_l2, fvA_c2, fvA_h3, fvA_l3, 15, false, true)
+
+// --- Maintenance: freshness, polarity flip, expiry -----------------------------
+// Iterated BACKWARDS so removing an element cannot skip the next one.
+var int freshBull = 0
+var int freshBear = 0
+freshBull := 0
+freshBear := 0
+
+// Per-bar touch state. Declared with var so the fields persist across the
+// intrabar recalculations of a realtime bar, then reset at the top of each bar.
+var bool  touchFired = false
+var bool  touchBull  = false
+var float touchTop   = na
+var float touchBot   = na
+var int   touchTf    = 0
+var int   touchKind  = 0
+touchFired := false
+
+if array.size(zones) > 0
+    for i = array.size(zones) - 1 to 0
+        Zone z = array.get(zones, i)
+        bool inside = high >= z.bot and low <= z.top
+
+        // A CLOSE beyond the far side flips an FVG into an inverse FVG - the
+        // level is rejected, so it changes sides rather than simply dying.
+        bool flipped = false
+        if z.kind == 1
+            if z.bull and close < z.bot
+                z.bull  := false
+                z.kind  := 2
+                z.fresh := true
+                flipped := true
+            else if not z.bull and close > z.top
+                z.bull  := true
+                z.kind  := 2
+                z.fresh := true
+                flipped := true
+
+        // First touch consumes the zone. Checked AFTER the flip so a newly
+        // inverted zone is not instantly consumed by the bar that created it.
+        if inside and not flipped and z.fresh
+            z.fresh := false
+            // Stash the touch rather than alerting here: the reversal score is
+            // computed further down and is the whole point of the message.
+            // Only the FIRST fresh zone touched on a bar is reported - firing per
+            // zone would blow through the 15-alerts-per-3-minutes ceiling the
+            // moment price entered a cluster of overlapping levels.
+            if not touchFired
+                touchFired  := true
+                touchBull   := z.bull
+                touchTop    := z.top
+                touchBot    := z.bot
+                touchTf     := z.tfm
+                touchKind   := z.kind
+
+        if bar_index - z.born > i_zoneTtl
+            if not na(z.bx)
+                box.delete(z.bx)
+            array.remove(zones, i)
+        else
+            if not na(z.bx)
+                box.set_right(z.bx, bar_index + 1)
+                // Spent zones fade rather than vanish, so the chart still shows
+                // which levels have already been worked through.
+                color cc = z.bull ? color.teal : color.maroon
+                box.set_bgcolor(z.bx, color.new(cc, z.fresh ? 90 : 97))
+                box.set_border_color(z.bx, color.new(cc, z.fresh ? 20 : 70))
+            if z.fresh
+                if z.bull
+                    freshBull += 1
+                else
+                    freshBear += 1
+
+// --- Which fresh zone is price testing right now? -----------------------------
+// The NEAREST qualifying zone wins - when price sits inside two, the tighter one
+// gives the better stop and is the level actually being defended.
+float testBullTop = na
+float testBullBot = na
+float testBearTop = na
+float testBearBot = na
+
+if array.size(zones) > 0
+    for i = 0 to array.size(zones) - 1
+        Zone z = array.get(zones, i)
+        bool usable = z.fresh or not i_freshOnly
+        bool inside = low <= z.top and high >= z.bot
+        if usable and inside
+            if z.bull
+                if na(testBullBot) or (z.top - z.bot) < (testBullTop - testBullBot)
+                    testBullTop := z.top
+                    testBullBot := z.bot
+            else
+                if na(testBearBot) or (z.top - z.bot) < (testBearTop - testBearBot)
+                    testBearTop := z.top
+                    testBearBot := z.bot
+
+bool atBullZone = not na(testBullBot)
+bool atBearZone = not na(testBearBot)
+
+// =============================================================================
+//  BREAK OR REVERSE
+//
+//  Price reaching a zone is not a trade. Price reaching a zone EXHAUSTED is.
+//  Four independent votes, each answering "will this level hold?":
+//
+//    1. RSI at its extreme AND turning back   - the sellers/buyers are spent
+//    2. Stochastic extreme AND %K crossing %D - the turn has actually begun
+//    3. Price on the correct side of the slow EMA - with the larger trend
+//    4. Fast EMA on the correct side of the mid EMA - near-term momentum agrees
+//
+//  The inverse reading is the useful half: oversold and STILL FALLING into a
+//  demand zone is the signature of a level about to break, and that is a trade
+//  to skip rather than to fade. Scored rather than hard-ANDed so the strictness
+//  is one tunable number - sweep i_minRevScore before trusting any value of it.
+// =============================================================================
+bool rsiTurnUp   = rsiV < i_rsiOs and rsiV > rsiV[1]
+bool rsiTurnDn   = rsiV > i_rsiOb and rsiV < rsiV[1]
+bool stochTurnUp = stochK < i_stochOs and stochK > stochD
+bool stochTurnDn = stochK > i_stochOb and stochK < stochD
+
+int revScoreLong  = (rsiTurnUp ? 1 : 0) + (stochTurnUp ? 1 : 0) + (close > emaSlow ? 1 : 0) + (emaFast > emaMid ? 1 : 0)
+int revScoreShort = (rsiTurnDn ? 1 : 0) + (stochTurnDn ? 1 : 0) + (close < emaSlow ? 1 : 0) + (emaFast < emaMid ? 1 : 0)
+
+bool zoneLongSignal  = atBullZone and revScoreLong  >= i_minRevScore
+bool zoneShortSignal = atBearZone and revScoreShort >= i_minRevScore
+
+
+// =============================================================================
+//  ZONE TOUCH ALERT
+//
+//  Fires the first time price enters a zone that was still fresh, carrying the
+//  break-or-reverse read with it - a touch on its own tells you nothing about
+//  whether to act, which is the entire premise of this model.
+//
+//  alert() rather than alertcondition() because alertcondition cannot take a
+//  series string, so the message could not include the live numbers. When
+//  creating the alert in TradingView, pick this strategy and choose
+//  "alert() function calls" - NOT "order fill events", which is a different
+//  trigger and will never fire this.
+//
+//  freq_once_per_bar caps it at one per bar. TradingView STOPS an alert that
+//  exceeds 15 triggers in 3 minutes, and overlapping zones can be entered
+//  several times inside a single candle.
+// =============================================================================
+bool alertKindOk = i_alertZoneKinds == "all zones" or touchKind == 0
+string touchKindName = touchKind == 0 ? "ORDER BLOCK" : touchKind == 1 ? "FVG" : "INVERSE FVG"
+int touchScore = touchBull ? revScoreLong : revScoreShort
+
+string touchMsg = ""
+if touchFired
+    touchMsg := touchKindName + " TOUCH"
+    touchMsg := touchMsg + " | " + (touchBull ? "demand (long bias)" : "supply (short bias)")
+    touchMsg := touchMsg + " | " + syminfo.ticker + " " + timeframe.period
+    touchMsg := touchMsg + " | zone " + str.tostring(touchBot, format.mintick) + " - " + str.tostring(touchTop, format.mintick)
+    touchMsg := touchMsg + " (" + str.tostring(touchTf) + "m)"
+    touchMsg := touchMsg + " | price " + str.tostring(close, format.mintick)
+    touchMsg := touchMsg + " | reversal score " + str.tostring(touchScore) + "/4"
+    // The actionable half: a low score at a zone is the signature of a level
+    // about to break, which is a reason to stand aside rather than to fade it.
+    touchMsg := touchMsg + (touchScore >= i_minRevScore ? " -> REVERSAL likely" : " -> BREAK likely, stand aside")
+
+if i_alertZoneTouch and touchFired and alertKindOk
+    alert(touchMsg, alert.freq_once_per_bar)
+
+// ----- src/70-orderflow.pine -------------------------------------------
+// =============================================================================
+//  70 - ORDER FLOW PROXY  (OFF BY DEFAULT - READ THIS BEFORE ENABLING)
+// =============================================================================
+//  You asked for order flow. Here is the honest position, because it changes
+//  what is possible rather than merely how hard it is:
+//
+//  1. SPOT XAUUSD HAS NO REAL TRADED VOLUME ON TRADINGVIEW.
+//     Per TradingView's own volume support page: FOREX.COM forex and CFDs carry
+//     no volume at all, and TVC: CFDs have no calculated volume. Where a forex
+//     feed does report "volume" (OANDA, Capital.com) it is the broker's TICK
+//     COUNT - how many times the price updated - not contracts or ounces
+//     transacted. Gold is OTC; there is no central tape to aggregate.
+//
+//  2. request.footprint() CANNOT RESCUE THIS ON A SPOT CHART.
+//     It takes no symbol argument - it operates on the chart's own dataset - so
+//     GC1! footprint can never be imported onto an XAUUSD chart. It is also
+//     Premium/Ultimate only, limited to one unique call per script, and
+//     TradingView documents the footprint study as "repainting by design"
+//     because historical rows are reconstructed from escalating intrabar
+//     intervals (1 tick -> 1 second -> 1 minute -> 60 minutes) as finer history
+//     runs out. That is worse than returning na: it yields a backtest that
+//     looks clean and cannot be reproduced live.
+//
+//  3. REAL GOLD ORDER FLOW LIVES ON COMEX FUTURES (GC1! / MGC1!), and using it
+//     means charting the futures contract, not the CFD. Real-time CME data is a
+//     separate paid add-on that is not bundled with any TradingView tier - and
+//     TradingView generally classifies an individual employed by a bank as a
+//     Securities Professional, which prices that add-on at roughly $548/month
+//     rather than $7. Check your subscriber status before assuming otherwise.
+//
+//  WHAT THIS FILE ACTUALLY PROVIDES is a tick-count delta PROXY: intrabars are
+//  classified bullish/bearish by their own close-vs-open and weighted by tick
+//  count. It measures "which direction did price update in more actively",
+//  which correlates with pressure but is NOT delta in the order-flow sense.
+//  It cannot see resting liquidity, absorption, or the bid/ask split.
+//
+//  Treat any edge this filter appears to add as unproven until tested against
+//  the same strategy with the filter off.
+// =============================================================================
+
+var float ofDelta = 0.0
+var int   ofBars  = 0
+bool ofBull = true
+bool ofBear = true
+
+// Requested but impossible: the operator enabled the filter on a feed with no
+// traded volume (i.e. any gold CFD). The filter stays PERMISSIVE rather than
+// blocking every trade, but this flag surfaces in the diagnostics table so the
+// misconfiguration is visible instead of silently doing nothing.
+bool ofUnavailable = i_useOfFilter and not hasVolume
+
+// Both operands are plain bools, so lazy evaluation is harmless - and it is what
+// keeps the intrabar quota unspent when the filter is off or unusable.
+if i_useOfFilter and hasVolume
+    // v6 allows request.* inside conditional blocks (dynamic requests are the
+    // default), so the intrabar quota is only consumed when the filter is on.
+    // Quota reality: 100,000 intrabars on Premium. Pulling 1-second intrabars
+    // into a 1m chart is 60 per bar, which covers only ~1,666 chart bars -
+    // about 1.2 trading days. The quota, not the chart bar limit, is the real
+    // ceiling on any LTF-derived study.
+    array<float> ltfO = request.security_lower_tf(syminfo.tickerid, i_ofLtf, open)
+    array<float> ltfC = request.security_lower_tf(syminfo.tickerid, i_ofLtf, close)
+    array<float> ltfV = request.security_lower_tf(syminfo.tickerid, i_ofLtf, volume)
+
+    // The same RE10052 exposure as any request.* collection: treat an absent
+    // array as zero intrabars rather than assuming an empty one comes back.
+    float d = 0.0
+    int n = na(ltfC) ? 0 : array.size(ltfC)
+    if n > 0 and not na(ltfO) and not na(ltfV) and array.size(ltfO) == n and array.size(ltfV) == n
+        for i = 0 to n - 1
+            float o = array.get(ltfO, i)
+            float c = array.get(ltfC, i)
+            float v = nz(array.get(ltfV, i), 0.0)
+            if c > o
+                d += v
+            else if c < o
+                d -= v
+    ofDelta := d
+    ofBars  := n
+    ofBull  := d > 0
+    ofBear  := d < 0
+
+// ----- src/80-risk.pine ------------------------------------------------
+// =============================================================================
+//  80 - RISK
+// =============================================================================
+
+// Position size in OUNCES from a fixed fractional risk and the actual stop
+// distance. Computed in Pine and passed via qty= rather than using
+// strategy.percent_of_equity, which interacts badly with gold's contract sizing.
+qtyFor(float entryPx, float stopPx) =>
+    float dist    = math.abs(entryPx - stopPx)
+    float riskUsd = strategy.equity * (i_riskPct / 100.0)
+    // Guard the divide: a zero-width stop would otherwise size infinitely.
+    dist > 0 ? riskUsd / dist : 0.0
+
+// --- Trade-rate governors ----------------------------------------------------
+// These exist for TWO reasons, only one of which is about trading:
+//
+//  (a) Risk: gold whipsaws, and an unthrottled scalper will revenge-trade a
+//      chop regime until the day is gone.
+//  (b) SURVIVAL OF THE LIVE ALERT: TradingView STOPS an alert that fires more
+//      than 15 times in 3 minutes. Every entry is one order-fill event and
+//      every exit is another, so ~7 round trips in 3 minutes kills the alert -
+//      and TradingView does not document whether it auto-restarts, so a live
+//      bot can go silently dead mid-session.
+var int lastTradeBar = na
+bool cooldownOk = na(lastTradeBar) or (bar_index - lastTradeBar) >= i_cooldownBars
+bool dailyOk    = tradesToday < i_maxTradesDay
+
+// Belt and braces: the built-in emulator-enforced cap. Hand-rolled counters can
+// be defeated by a logic bug; this one cannot. Entry + exit is 2 fills, so the
+// order budget is roughly twice the entry budget.
+strategy.risk.max_intraday_filled_orders(i_maxTradesDay * 2)
+
+// ----- src/90-entries.pine ---------------------------------------------
+// =============================================================================
+//  90 - ENTRIES, EXITS, ALERTS
+//
+//  THE v1 SETUP, in words (long side; short is the mirror):
+//    1. Price is inside a killzone and not near the daily break.
+//    2. Higher-timeframe bias is bullish.
+//    3. Sellside liquidity was recently swept - a wick took out a swing low or
+//       the Asian low and closed back above it.
+//    4. Market structure then SHIFTED bullish (CHoCH) within the arming window.
+//    5. That displacement leg left a bullish fair value gap.
+//    6. Price is in discount (below the dealing-range midpoint).
+//  -> place a LIMIT buy at the FVG's consequent encroachment (midpoint),
+//     stop below the sweep low, target at a fixed R multiple.
+//
+//  Five concepts, one entry trigger. Held deliberately small: every extra
+//  confluence condition on a 1m/5m gold chart cuts the sample size faster than
+//  it improves the edge, and gold scalping backtests are already fragile enough
+//  that overfitting is the default outcome rather than a risk.
+// =============================================================================
+
+// --- Arming latches for the structure shift ----------------------------------
+// chochUp is true only on the exact bar the shift is detected, but the FVG that
+// justifies the entry may print a bar or two later. These latches keep the
+// setup alive for a bounded window instead of requiring simultaneity.
+var int barsSinceChochUp = 100000
+var int barsSinceChochDn = 100000
+barsSinceChochUp := chochUp   ? 0 : barsSinceChochUp + 1
+barsSinceChochDn := chochDown ? 0 : barsSinceChochDn + 1
+bool chochUpArmed = barsSinceChochUp <= i_sweepLookback
+bool chochDnArmed = barsSinceChochDn <= i_sweepLookback
+
+// --- Gate composition --------------------------------------------------------
+// Every operand here is a plain bool or int computed earlier at global scope.
+// Nothing calls ta.* inline, so lazy and/or cannot starve an indicator.
+bool biasLongOk  = not i_useHtfBias  or htfBias ==  1
+bool biasShortOk = not i_useHtfBias  or htfBias == -1
+bool ofLongOk    = not i_useOfFilter or ofBull
+bool ofShortOk   = not i_useOfFilter or ofBear
+bool flat        = strategy.position_size == 0
+
+// --- Which zone supplies the entry price? ------------------------------------
+// Either a live FVG or - if enabled - a live inverse FVG. The FRESHER of the two
+// wins, because the more recent imbalance is the one price is currently reacting
+// to. The IFVG is an alternative TRIGGER, so enabling it adds setups instead of
+// filtering them away.
+bool ifvgUpOk = i_useIfvg and ifvgUpLive
+bool ifvgDnOk = i_useIfvg and ifvgDnLive
+
+bool useIfvgLong  = ifvgUpOk and (not fvgUpLive or nz(ifvgUpBar, -1) > nz(fvgUpBar, -1))
+bool useIfvgShort = ifvgDnOk and (not fvgDnLive or nz(ifvgDnBar, -1) > nz(fvgDnBar, -1))
+
+float longCe   = useIfvgLong  ? ifvgUpCe  : fvgUpCe
+float longBot  = useIfvgLong  ? ifvgUpBot : fvgUpBot
+float longTop  = useIfvgLong  ? ifvgUpTop : fvgUpTop
+float shortCe  = useIfvgShort ? ifvgDnCe  : fvgDnCe
+float shortTop = useIfvgShort ? ifvgDnTop : fvgDnTop
+float shortBot = useIfvgShort ? ifvgDnBot : fvgDnBot
+
+// Resting level inside the zone. Price falls INTO a bullish zone from above, so
+// its TOP is the near (proximal) edge; for a bearish zone the BOTTOM is.
+float longEntry  = i_entryLevel == "proximal" ? longTop  : i_entryLevel == "distal" ? longBot  : longCe
+float shortEntry = i_entryLevel == "proximal" ? shortBot : i_entryLevel == "distal" ? shortTop : shortCe
+
+bool zoneLongAvail  = fvgUpLive or ifvgUpOk
+bool zoneShortAvail = fvgDnLive or ifvgDnOk
+
+// STRUCTURAL DEPENDENCY, not a preference. The zone supplies the entry PRICE, so
+// a live one is required to place an order no matter what the "Require a fair
+// value gap" toggle says.
+//
+// fvgUpCe and friends are `var` and are never reset to na, so without this guard
+// switching that toggle off did NOT remove the FVG requirement - it left the
+// strategy resting limit orders at the midpoint of a gap that had already been
+// invalidated, sometimes hours earlier. A stale level with no meaning behind it.
+// Any backtest produced that way is an artifact of the bookkeeping, not a result.
+bool zoneLongUsable  = zoneLongAvail  and not na(longEntry)  and not na(longBot)
+bool zoneShortUsable = zoneShortAvail and not na(shortEntry) and not na(shortTop)
+
+// Premium/discount is tested against the ENTRY PRICE and the dealing range from
+// 55-dealingrange.pine - not against the current close and the current swing
+// range, which was the bug that starved v1 down to ~4 trades in two years.
+bool pdLongOk  = not i_usePdFilter or (not na(dlEq) and not na(longEntry)  and longEntry  <= dlEq)
+bool pdShortOk = not i_usePdFilter or (not na(dsEq) and not na(shortEntry) and shortEntry >= dsEq)
+
+bool sweepLongOk  = not i_requireSweep or sweepLoArmed
+bool sweepShortOk = not i_requireSweep or sweepHiArmed
+bool chochLongOk  = not i_requireChoch or chochUpArmed
+bool chochShortOk = not i_requireChoch or chochDnArmed
+bool fvgLongOk    = not i_requireFvg   or zoneLongAvail
+bool fvgShortOk   = not i_requireFvg   or zoneShortAvail
+
+// --- HTF order block / breaker gate ------------------------------------------
+// Asks only whether the entry price sits inside the active HTF zone (plus an ATR
+// tolerance). Zone resolution lives in 65-htfzone.pine.
+bool htfZoneLongOk  = zoneOff or (zUpLive and not na(zUpLo) and longEntry  >= zUpLo - zoneTol and longEntry  <= zUpHi + zoneTol)
+bool htfZoneShortOk = zoneOff or (zDnLive and not na(zDnLo) and shortEntry >= zDnLo - zoneTol and shortEntry <= zDnHi + zoneTol)
+
+// --- Volatility regime gate --------------------------------------------------
+bool volOk = i_volRegime == "both" or (i_volRegime == "high only" and hiVol) or (i_volRegime == "low only" and not hiVol)
+
+// --- DXY confirmation gate ---------------------------------------------------
+// "trend": gold long only while the dollar is BELOW its EMA. The inverse mapping
+//          is the whole point - a rising dollar is a headwind for gold.
+// "smt":   require the divergence computed in 20-context.
+bool dxyLongOk  = i_dxyMode == "off" ? true : i_dxyMode == "trend" ? dxyBias <= 0 : smtBull
+bool dxyShortOk = i_dxyMode == "off" ? true : i_dxyMode == "trend" ? dxyBias >= 0 : smtBear
+
+// --- Funnel stages -----------------------------------------------------------
+// Deliberately written as a CUMULATIVE chain rather than one flat `and`, so
+// 96-diagnostics.pine can count survivors at each step and show exactly where
+// candidate trades die. Cheap: these are plain bools already computed above.
+bool gL1 = kzOk and breakOk and weekOk
+bool gL2 = gL1 and cooldownOk and dailyOk
+bool gL3 = gL2 and biasLongOk
+bool gL4 = gL3 and sweepLongOk
+bool gL5 = gL4 and chochLongOk
+bool gL6 = gL5 and fvgLongOk
+bool gL7 = gL6 and ofLongOk
+bool gL8 = gL7 and pdLongOk
+bool gL9  = gL8 and htfZoneLongOk
+bool gL10 = gL9 and volOk
+bool gL11 = gL10 and dxyLongOk
+
+bool gS1 = kzOk and breakOk and weekOk
+bool gS2 = gS1 and cooldownOk and dailyOk
+bool gS3 = gS2 and biasShortOk
+bool gS4 = gS3 and sweepShortOk
+bool gS5 = gS4 and chochShortOk
+bool gS6 = gS5 and fvgShortOk
+bool gS7 = gS6 and ofShortOk
+bool gS8 = gS7 and pdShortOk
+bool gS9  = gS8 and htfZoneShortOk
+bool gS10 = gS9 and volOk
+bool gS11 = gS10 and dxyShortOk
+
+bool dirLongOk  = i_direction != "short only"
+bool dirShortOk = i_direction != "long only"
+
+// --- Entry model selection ----------------------------------------------------
+// Two models share every gate above (sessions, throttle, direction) and every
+// exit below. They differ only in what constitutes a SETUP and where the entry
+// and stop sit, which is exactly the comparison worth running.
+//
+//   ict   - sweep + CHoCH + FVG + discount, resting limit at the zone level
+//   zones - price tests a FRESH higher-timeframe zone and the oscillators say it
+//           will hold rather than break; market entry on the testing bar
+bool useZoneModel = i_entryModel == "zones"
+
+// Session/throttle/direction apply to both models. The zone model deliberately
+// does NOT inherit the HTF-bias, sweep, CHoCH or discount gates - carrying those
+// over would make it the same strategy wearing a different entry, and there
+// would be nothing to compare.
+bool baseOk = kzOk and breakOk and weekOk and cooldownOk and dailyOk
+
+bool longSetup  = useZoneModel ? (flat and baseOk and dirLongOk  and zoneLongSignal)
+     : (flat and gL11 and dirLongOk  and zoneLongUsable)
+bool shortSetup = useZoneModel ? (flat and baseOk and dirShortOk and zoneShortSignal)
+     : (flat and gS11 and dirShortOk and zoneShortUsable)
+
+// --- Webhook payload ---------------------------------------------------------
+// Built by concatenation rather than str.format so there is no ambiguity about
+// brace escaping in the JSON. Keep the result well under 4,000 characters: the
+// Pine-side string limit is ~40,960 but TradingView separately caps the ALERT
+// DIALOG message field at 4,000, and that is the one the webhook body comes from.
+//
+// "key" is an idempotency key. Webhook delivery is at-most-once with a 3-second
+// timeout and no documented retry, and TradingView admits webhooks "may
+// occasionally fail to reach the specified URL" - so the executor must be able
+// to recognise a duplicate rather than trust arrival-exactly-once.
+// Assembled as a sequence of COMPLETE statements, not one continued expression.
+// Pine treats a continuation line that dedents back to the statement's own indent
+// as a brand new statement, so a trailing "+" followed by a dedented line raises
+// "end of line without line continuation" (CE10156). The first version of this
+// function closed its JSON with a '}' dedented to the function-body indent and
+// failed to compile for exactly that reason. Sequential ":=" has no such trap.
+alertJson(string action, float px, float sl, float tp, float q) =>
+    string s = '{"v":1,"strat":"ICT-XAU-v1"'
+    s := s + ',"action":"' + action + '"'
+    s := s + ',"symbol":"' + syminfo.tickerid + '"'
+    s := s + ',"tf":"' + timeframe.period + '"'
+    s := s + ',"price":' + str.tostring(px, format.mintick)
+    s := s + ',"sl":' + str.tostring(sl, format.mintick)
+    s := s + ',"tp":' + str.tostring(tp, format.mintick)
+    s := s + ',"qty":' + str.tostring(q, "#.####")
+    s := s + ',"key":"' + str.tostring(time, "#") + "-" + action + '"'
+    s := s + '}'
+    s
+
+// --- Long --------------------------------------------------------------------
+// Stop distance at order time is carried forward so the diagnostics can express
+// excursions and commission in R rather than dollars.
+var float pendingStop = na
+var float pendingRisk = na
+// Trade context captured at ORDER time and carried to the fill, so 97-attribution
+// can bucket each closed trade by what actually produced it.
+var bool  pendingIsIfvg = false
+var bool  pendingIsAsia = false
+var int longOrderBar = na
+
+if longSetup
+    // The zone model enters at MARKET on the bar that tests the zone, so the
+    // reference price is the close. The ICT model rests a limit at a computed
+    // level. 92-exits recomputes R from the actual fill either way, so the
+    // approximation here only affects sizing and the initial target.
+    float entryPx = useZoneModel ? close : longEntry
+    // Stop anchor: see i_stopAnchor. "zone" keeps 1R small so the target stays
+    // reachable; "sweep" is structurally purer but often puts 1R far away.
+    float anchorZone  = longBot
+    float anchorSweep = nz(sweepLoPrice, longBot)
+    float baseLo = useZoneModel ? testBullBot : i_stopAnchor == "zone" ? anchorZone : i_stopAnchor == "sweep" ? anchorSweep : math.min(anchorSweep, anchorZone)
+    float stopPx  = baseLo - atr14 * i_stopBufAtr
+    float dist    = entryPx - stopPx
+    if dist > 0 and dist >= atr14 * i_minStopAtr
+        float q = qtyFor(entryPx, stopPx)
+        if q > 0
+            // Recorded for exit management (92-exits) and the diagnostics (96).
+            pendingStop   := stopPx
+            pendingRisk   := dist
+            pendingIsIfvg := useIfvgLong
+            pendingIsAsia := sweepLoWasAsia
+            float tp1 = entryPx + dist * i_partialR
+            float tp2 = entryPx + dist * (i_usePartial ? i_runnerR : i_rr)
+            // Market when the zone model is active - the setup IS the touch, so a
+            // resting limit would simply miss it.
+            if useZoneModel
+                strategy.entry("L", strategy.long, qty = q,
+                     alert_message = alertJson("buy", entryPx, stopPx, tp2, q))
+            else
+                strategy.entry("L", strategy.long, qty = q, limit = entryPx,
+                     alert_message = alertJson("buy", entryPx, stopPx, tp2, q))
+            // Exits are attached AT ORDER TIME, with from_entry, so protection
+            // exists from the moment the entry fills rather than from the next
+            // bar close. 92-exits.pine only re-issues them to move the stop.
+            //
+            // stop= and limit= ONLY. In v6 strategy.exit() evaluates relative AND
+            // absolute parameters, so the old v5 habit of passing a throwaway
+            // profit=0 alongside limit= now exits instantly.
+            if i_usePartial
+                strategy.exit("L-x1", from_entry = "L", qty_percent = i_partialPct, stop = stopPx, limit = tp1,
+                     alert_message = alertJson("partial_long", entryPx, stopPx, tp1, q))
+                strategy.exit("L-x2", from_entry = "L", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_long", entryPx, stopPx, tp2, q))
+            else
+                strategy.exit("L-x2", from_entry = "L", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_long", entryPx, stopPx, tp2, q))
+            // Only stamp the FIRST bar of a setup episode. Stamping every bar
+            // reset the TTL continuously, so "cancel after N bars" never fired
+            // and a stale order could rest for as long as the setup stayed armed.
+            if na(longOrderBar)
+                longOrderBar := bar_index
+
+// --- Short -------------------------------------------------------------------
+var int shortOrderBar = na
+
+if shortSetup
+    float entryPx = useZoneModel ? close : shortEntry
+    float anchorZoneS  = shortTop
+    float anchorSweepS = nz(sweepHiPrice, shortTop)
+    float baseHi = useZoneModel ? testBearTop : i_stopAnchor == "zone" ? anchorZoneS : i_stopAnchor == "sweep" ? anchorSweepS : math.max(anchorSweepS, anchorZoneS)
+    float stopPx  = baseHi + atr14 * i_stopBufAtr
+    float dist    = stopPx - entryPx
+    if dist > 0 and dist >= atr14 * i_minStopAtr
+        float q = qtyFor(entryPx, stopPx)
+        if q > 0
+            pendingStop   := stopPx
+            pendingRisk   := dist
+            pendingIsIfvg := useIfvgShort
+            pendingIsAsia := sweepHiWasAsia
+            float tp1 = entryPx - dist * i_partialR
+            float tp2 = entryPx - dist * (i_usePartial ? i_runnerR : i_rr)
+            if useZoneModel
+                strategy.entry("S", strategy.short, qty = q,
+                     alert_message = alertJson("sell", entryPx, stopPx, tp2, q))
+            else
+                strategy.entry("S", strategy.short, qty = q, limit = entryPx,
+                     alert_message = alertJson("sell", entryPx, stopPx, tp2, q))
+            if i_usePartial
+                strategy.exit("S-x1", from_entry = "S", qty_percent = i_partialPct, stop = stopPx, limit = tp1,
+                     alert_message = alertJson("partial_short", entryPx, stopPx, tp1, q))
+                strategy.exit("S-x2", from_entry = "S", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_short", entryPx, stopPx, tp2, q))
+            else
+                strategy.exit("S-x2", from_entry = "S", stop = stopPx, limit = tp2,
+                     alert_message = alertJson("close_short", entryPx, stopPx, tp2, q))
+            if na(shortOrderBar)
+                shortOrderBar := bar_index
+
+// --- Cancel stale working orders ---------------------------------------------
+// A resting limit order whose justification has expired is how scalping
+// strategies quietly accumulate phantom fills hours after the setup died.
+bool longStale  = not na(longOrderBar)  and (bar_index - longOrderBar  > i_orderTtlBars or not zoneLongAvail)
+bool shortStale = not na(shortOrderBar) and (bar_index - shortOrderBar > i_orderTtlBars or not zoneShortAvail)
+
+if flat and longStale
+    strategy.cancel("L")
+    longOrderBar := na
+if flat and shortStale
+    strategy.cancel("S")
+    shortOrderBar := na
+
+// --- Bookkeeping -------------------------------------------------------------
+bool justEntered = strategy.position_size != 0 and strategy.position_size[1] == 0
+if justEntered
+    lastTradeBar := bar_index
+    tradesToday  += 1
+    longOrderBar  := na
+    shortOrderBar := na
+
+// ----- src/92-exits.pine -----------------------------------------------
+// =============================================================================
+//  92 - EXIT MANAGEMENT (breakeven move, time exit)
+// =============================================================================
+//  The stop and both targets are attached in 90-entries.pine AT ORDER TIME with
+//  from_entry, so the position is protected from the instant it fills. This file
+//  only MODIFIES a live position: it moves the stop after a partial fills, and
+//  optionally times a stalled trade out.
+//
+//  Re-issuing strategy.exit() with the SAME id replaces the existing order
+//  rather than adding one, which is what makes an in-place stop move possible.
+//
+//  Why a breakeven move matters here specifically: at a sub-33% win rate the
+//  trades that travel most of the way to target and then reverse are the ones
+//  that decide the system. With a single fixed target they are full losses. Bank
+//  a partial, move to breakeven, and they become scratches - which changes the
+//  expectancy without touching the entry logic or shrinking the sample.
+// =============================================================================
+
+var float aStop     = na       // live stop, may be moved to breakeven
+var float aTp2      = na       // runner target
+var float aEntry    = na       // actual fill price
+var float aRisk     = na       // 1R in price terms, from the ACTUAL fill
+var int   aBar      = na       // bar the position opened
+var bool  aIsLong   = false
+var bool  partialDone = false
+
+// --- Capture the real fill ---------------------------------------------------
+// R is recomputed from strategy.position_avg_price rather than reused from the
+// order's intended price, because a limit can fill at a slightly better level
+// and every downstream R figure would otherwise be subtly wrong.
+if justEntered
+    aEntry      := strategy.position_avg_price
+    aStop       := pendingStop
+    aIsLong     := strategy.position_size > 0
+    aBar        := bar_index
+    partialDone := false
+    aRisk       := math.abs(aEntry - nz(aStop, aEntry))
+    aTp2        := aIsLong ? aEntry + aRisk * (i_usePartial ? i_runnerR : i_rr) : aEntry - aRisk * (i_usePartial ? i_runnerR : i_rr)
+
+// --- Detect the partial fill --------------------------------------------------
+// Position size shrank but did not reach zero: the first target filled.
+bool sizeShrank = strategy.position_size != 0 and math.abs(strategy.position_size) < math.abs(strategy.position_size[1])
+bool partialJustFilled = i_usePartial and not partialDone and sizeShrank
+
+if partialJustFilled
+    partialDone := true
+    if i_moveBeAfter and not na(aEntry)
+        aStop := aEntry
+
+// --- Runner trail -------------------------------------------------------------
+// Only engages once the partial is banked (or immediately when partials are off),
+// so the initial risk is never tightened before the trade has proved anything.
+// The stop RATCHETS - math.max for longs, math.min for shorts - so it can only
+// ever move in the favourable direction. A trail that can loosen is not a trail.
+bool trailing  = i_trailMode != "off"
+bool mayManage = strategy.position_size != 0 and (partialDone or not i_usePartial)
+
+if mayManage and trailing
+    if aIsLong
+        float candL = i_trailMode == "atr" ? high - atr14 * i_trailAtr : lastSwingLo
+        if not na(candL)
+            aStop := math.max(nz(aStop, candL), candL)
+    else
+        float candS = i_trailMode == "atr" ? low + atr14 * i_trailAtr : lastSwingHi
+        if not na(candS)
+            aStop := math.min(nz(aStop, candS), candS)
+
+// --- Re-issue the runner leg --------------------------------------------------
+// Touched only when something actually changed: a breakeven move or an active
+// trail. Otherwise the orders placed at entry time already say the right thing.
+//
+// When trailing, the fixed limit is deliberately OMITTED - capping a trailed
+// runner at a fixed R defeats the reason for trailing in the first place, which
+// is to keep the tail of the MFE distribution.
+bool needsReissue = mayManage and ((partialDone and i_moveBeAfter) or trailing)
+
+if needsReissue and not na(aStop)
+    if aIsLong
+        if trailing
+            strategy.exit("L-x2", from_entry = "L", stop = aStop,
+                 alert_message = alertJson("close_long", nz(aEntry, close), aStop, nz(aTp2, close), math.abs(strategy.position_size)))
+        else if not na(aTp2)
+            strategy.exit("L-x2", from_entry = "L", stop = aStop, limit = aTp2,
+                 alert_message = alertJson("close_long", nz(aEntry, close), aStop, aTp2, math.abs(strategy.position_size)))
+    else
+        if trailing
+            strategy.exit("S-x2", from_entry = "S", stop = aStop,
+                 alert_message = alertJson("close_short", nz(aEntry, close), aStop, nz(aTp2, close), math.abs(strategy.position_size)))
+        else if not na(aTp2)
+            strategy.exit("S-x2", from_entry = "S", stop = aStop, limit = aTp2,
+                 alert_message = alertJson("close_short", nz(aEntry, close), aStop, aTp2, math.abs(strategy.position_size)))
+
+// --- Time exit ---------------------------------------------------------------
+// With pyramiding = 0 a single stalled trade blocks every setup behind it, so a
+// trade that has gone nowhere is costly in opportunity terms even when its P&L
+// is flat. Off by default so it can be measured on its own.
+bool timedOut = i_maxBarsInTrade > 0 and strategy.position_size != 0 and not na(aBar) and (bar_index - aBar) >= i_maxBarsInTrade
+if timedOut
+    strategy.close_all(comment = "time exit",
+         alert_message = alertJson(aIsLong ? "close_long" : "close_short", nz(aEntry, close), nz(aStop, close), nz(aTp2, close), math.abs(strategy.position_size)))
+
+// ----- src/95-plots.pine -----------------------------------------------
+// =============================================================================
+//  95 - VISUALS
+//
+//  Drawing objects are RECYCLED, never accumulated. The hard ceiling is 500
+//  boxes / lines / labels per script and this strategy declares 200 of each; on
+//  a 1m gold chart an ICT script that appends without deleting hits that within
+//  a single session and then silently stops drawing.
+// =============================================================================
+
+// --- Killzone shading --------------------------------------------------------
+bgcolor(i_showKz and inLondonKz ? color.new(color.blue,   92) : na, title = "London KZ")
+bgcolor(i_showKz and inNyAmKz   ? color.new(color.orange, 92) : na, title = "NY AM KZ")
+bgcolor(i_showKz and inBreak    ? color.new(color.gray,   90) : na, title = "Daily break")
+
+// --- Structure ---------------------------------------------------------------
+plot(i_showStruct ? lastSwingHi : na, "Swing high", color = color.new(color.red,   40), style = plot.style_stepline)
+plot(i_showStruct ? lastSwingLo : na, "Swing low",  color = color.new(color.green, 40), style = plot.style_stepline)
+// The DEALING RANGE equilibrium is what actually gates entries (see
+// 55-dealingrange.pine) - a long entry must rest below dlEq. The old swing-range
+// equilibrium is not plotted because it was never the right level to look at.
+plot(i_showStruct ? dlEq : na, "Long dealing eq",  color = color.new(color.teal,   30), style = plot.style_stepline)
+plot(i_showStruct ? dsEq : na, "Short dealing eq", color = color.new(color.maroon, 30), style = plot.style_stepline)
+
+// --- Asian range -------------------------------------------------------------
+plot(asiaHiFinal, "Asian high", color = color.new(color.purple, 30), style = plot.style_stepline)
+plot(asiaLoFinal, "Asian low",  color = color.new(color.purple, 30), style = plot.style_stepline)
+
+// --- FVG boxes with recycling ------------------------------------------------
+var array<box> fvgBoxes = array.new<box>()
+maxFvgBoxes = 40
+
+drawFvg(float top, float bot, color c) =>
+    box b = box.new(bar_index, top, bar_index + i_fvgTtlBars, bot,
+         border_color = color.new(c, 40), bgcolor = color.new(c, 88))
+    array.push(fvgBoxes, b)
+    if array.size(fvgBoxes) > maxFvgBoxes
+        box old = array.shift(fvgBoxes)
+        box.delete(old)
+
+if i_showFvg and newFvgUp
+    drawFvg(fvgUpTop, fvgUpBot, color.teal)
+if i_showFvg and newFvgDn
+    drawFvg(fvgDnTop, fvgDnBot, color.maroon)
+
+// --- Event markers -----------------------------------------------------------
+plotshape(sweptLow,  "Sweep low",  style = shape.triangleup,   location = location.belowbar, color = color.new(color.green, 0), size = size.tiny)
+plotshape(sweptHigh, "Sweep high", style = shape.triangledown, location = location.abovebar, color = color.new(color.red,   0), size = size.tiny)
+plotshape(chochUp,   "CHoCH up",   style = shape.labelup,      location = location.belowbar, color = color.new(color.lime,  0), size = size.tiny, text = "C")
+plotshape(chochDown, "CHoCH down", style = shape.labeldown,    location = location.abovebar, color = color.new(color.orange,0), size = size.tiny, text = "C")
+
+// --- Diagnostics table -------------------------------------------------------
+// Reads back the values that are easiest to get silently wrong: the instrument's
+// actual tick size, whether the HTF bias resolved at all, and whether the order
+// flow proxy is finding any intrabars.
+var table dbg = table.new(position.top_right, 2, 8, border_width = 1)
+if barstate.islast
+    table.cell(dbg, 0, 6, "venue",     text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 6, (isCrypto ? "crypto" : syminfo.type) + (hasVolume ? " / real vol" : " / NO vol"),
+         text_color = hasVolume ? color.green : color.orange, text_size = size.tiny)
+    table.cell(dbg, 0, 7, "gold week", text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 7, not i_mimicGoldHours ? "not enforced" : goldClosed ? "CLOSED" : "open", text_size = size.tiny)
+    table.cell(dbg, 0, 0, "mintick",   text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 0, str.tostring(tick), text_size = size.tiny)
+    table.cell(dbg, 0, 1, "HTF bias",  text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 1, htfBias == 1 ? "bull" : htfBias == -1 ? "bear" : "none", text_size = size.tiny)
+    table.cell(dbg, 0, 2, "trend",     text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 2, trend == 1 ? "bull" : trend == -1 ? "bear" : "none", text_size = size.tiny)
+    table.cell(dbg, 0, 3, "trades today", text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 3, str.tostring(tradesToday), text_size = size.tiny)
+    table.cell(dbg, 0, 4, "OF filter", text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 4, ofUnavailable ? "ON but NO VOLUME" : i_useOfFilter ? str.tostring(ofDelta, "#.##") + " (" + str.tostring(ofBars) + " bars)" : "off",
+         text_color = ofUnavailable ? color.red : color.white, text_size = size.tiny)
+    table.cell(dbg, 0, 5, "ATR(14)",   text_color = color.gray, text_size = size.tiny)
+    table.cell(dbg, 1, 5, str.tostring(atr14, format.mintick), text_size = size.tiny)
+
+// ----- src/96-diagnostics.pine -----------------------------------------
+// =============================================================================
+//  96 - SIGNAL FUNNEL
+//
+//  When a strategy produces four trades in two years, the win rate is not the
+//  finding - the finding is that almost nothing reaches the entry. But "which
+//  gate killed them?" is unanswerable by reading the source, because the answer
+//  depends on the data.
+//
+//  So count it. Each row is the number of BARS that survived every gate up to
+//  and including that row, cumulatively. The row where the number collapses is
+//  the filter to interrogate. Read it top to bottom and the bottleneck is
+//  obvious in one glance.
+//
+//  Note these are BAR counts, not trade counts: one setup can stay valid for
+//  several bars. Use them to compare gates against each other, not as a
+//  prediction of trade frequency. The last two rows are the real trade counts.
+// =============================================================================
+
+// One declaration per line: Pine has no comma-separated declaration form.
+var int nBars = 0
+var int cL1 = 0
+var int cL2 = 0
+var int cL3 = 0
+var int cL4 = 0
+var int cL5 = 0
+var int cL6 = 0
+var int cL7 = 0
+var int cL8 = 0
+var int cL9 = 0
+var int cL10 = 0
+var int cL11 = 0
+var int cS1 = 0
+var int cS2 = 0
+var int cS3 = 0
+var int cS4 = 0
+var int cS5 = 0
+var int cS6 = 0
+var int cS7 = 0
+var int cS8 = 0
+var int cS9 = 0
+var int cS10 = 0
+var int cS11 = 0
+var int cLOrders = 0
+var int cSOrders = 0
+
+nBars += 1
+if gL1
+    cL1 += 1
+if gL2
+    cL2 += 1
+if gL3
+    cL3 += 1
+if gL4
+    cL4 += 1
+if gL5
+    cL5 += 1
+if gL6
+    cL6 += 1
+if gL7
+    cL7 += 1
+if gL8
+    cL8 += 1
+if gL9
+    cL9 += 1
+if gL10
+    cL10 += 1
+if gL11
+    cL11 += 1
+
+if gS1
+    cS1 += 1
+if gS2
+    cS2 += 1
+if gS3
+    cS3 += 1
+if gS4
+    cS4 += 1
+if gS5
+    cS5 += 1
+if gS6
+    cS6 += 1
+if gS7
+    cS7 += 1
+if gS8
+    cS8 += 1
+if gS9
+    cS9 += 1
+if gS10
+    cS10 += 1
+if gS11
+    cS11 += 1
+
+if longSetup
+    cLOrders += 1
+if shortSetup
+    cSOrders += 1
+
+// =============================================================================
+//  MAXIMUM FAVOURABLE EXCURSION - how far trades ACTUALLY run
+//
+//  This is the measurement that settles the target question. A fixed 2R target
+//  is only right if trades reliably reach 2R; if the typical trade stalls at
+//  1.4R and reverses, a 2R target converts winners into losers, and if trades
+//  routinely sail past 3R the target is leaving money behind. Guessing at R:R
+//  from the win rate alone cannot distinguish those two cases - MFE can.
+//
+//  Everything is expressed in R (excursion / initial stop distance) so it is
+//  comparable across trades of different volatility.
+// =============================================================================
+var float mfeR      = 0.0
+var float sumMfeR   = 0.0
+var int   nTrades   = 0
+var int   nHit1R    = 0
+var int   nHit2R    = 0
+var int   nHit3R    = 0
+var float entryPxLive = na
+var float riskLive    = na
+
+bool posOpened = strategy.position_size != 0 and strategy.position_size[1] == 0
+bool posClosed = strategy.position_size == 0 and strategy.position_size[1] != 0
+
+if posOpened
+    entryPxLive := strategy.position_avg_price
+    riskLive    := pendingRisk
+    mfeR        := 0.0
+
+// Track the best excursion reached while the position is open. Uses the bar
+// extreme, not the close, because that is what a target would actually have hit.
+if strategy.position_size > 0 and not na(entryPxLive) and nz(riskLive, 0) > 0
+    mfeR := math.max(mfeR, (high - entryPxLive) / riskLive)
+else if strategy.position_size < 0 and not na(entryPxLive) and nz(riskLive, 0) > 0
+    mfeR := math.max(mfeR, (entryPxLive - low) / riskLive)
+
+if posClosed
+    sumMfeR += mfeR
+    nTrades += 1
+    if mfeR >= 1.0
+        nHit1R += 1
+    if mfeR >= 2.0
+        nHit2R += 1
+    if mfeR >= 3.0
+        nHit3R += 1
+
+// =============================================================================
+//  COST EFFICIENCY
+//
+//  Commission expressed as a fraction of risk, which is the only form that
+//  matters. Because size is derived from a fixed dollar risk, a TIGHTER stop
+//  means a LARGER position and therefore proportionally more commission - so
+//  cost in R rises as stops shrink. Read from the emulator's own per-trade
+//  commission rather than re-deriving it from the profile, so it stays correct
+//  whichever cost model was built.
+// =============================================================================
+var float sumComm    = 0.0
+var float sumRiskUsd = 0.0
+var float sumStopDist = 0.0
+
+if posClosed and strategy.closedtrades > 0
+    sumComm     += strategy.closedtrades.commission(strategy.closedtrades - 1)
+    sumRiskUsd  += strategy.equity * (i_riskPct / 100.0)
+    sumStopDist += nz(riskLive, 0)
+
+// --- Render -------------------------------------------------------------------
+pctOf(int n, int total) =>
+    total > 0 ? str.tostring(n * 100.0 / total, "#.##") + "%" : "-"
+
+var table fun = table.new(position.bottom_right, 4, 21, border_width = 1,
+     frame_color = color.gray, frame_width = 1)
+
+// Function declarations must be at GLOBAL scope - Pine rejects them inside an
+// indented block, so these live here rather than next to their call sites.
+zoneRow(int row, string label, int hits) =>
+    table.cell(fun, 0, row, label, text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, row, str.tostring(hits), text_size = size.tiny)
+    table.cell(fun, 2, row, "", text_size = size.tiny)
+    table.cell(fun, 3, row, nTrades > 0 ? pctOf(hits, nTrades) : "-", text_color = color.gray, text_size = size.tiny)
+
+funRow(int row, string label, int lv, int sv, int total) =>
+    table.cell(fun, 0, row, label, text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, row, str.tostring(lv), text_size = size.tiny)
+    table.cell(fun, 2, row, str.tostring(sv), text_size = size.tiny)
+    table.cell(fun, 3, row, pctOf(lv + sv, total * 2), text_color = color.gray, text_size = size.tiny)
+
+if i_showFunnel and barstate.islast
+    // The gate rows below describe the ICT chain. When the zone model is active
+    // those gates are computed but NOT used, so the header says which model is
+    // actually driving entries - otherwise the table reads as if the ICT stack
+    // were still in control.
+    table.cell(fun, 0, 0, useZoneModel ? "FUNNEL (ict gates - NOT in use)" : "SIGNAL FUNNEL", text_color = useZoneModel ? color.orange : color.white, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 0, "long",  text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 2, 0, "short", text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 3, 0, "% bars", text_color = color.white, text_size = size.tiny)
+
+    funRow(1,  "bars total",     nBars, nBars, nBars)
+    funRow(2,  "+ session/week", cL1, cS1, nBars)
+    funRow(3,  "+ cooldown/cap", cL2, cS2, nBars)
+    funRow(4,  "+ HTF bias",     cL3, cS3, nBars)
+    funRow(5,  "+ sweep",        cL4, cS4, nBars)
+    funRow(6,  "+ CHoCH",        cL5, cS5, nBars)
+    funRow(7,  "+ FVG live",     cL6, cS6, nBars)
+    funRow(8,  "+ order flow",   cL7, cS7, nBars)
+    funRow(9,  "+ discount/prem",cL8, cS8, nBars)
+    funRow(10, "+ HTF zone",     cL9,  cS9,  nBars)
+    funRow(11, "+ vol regime",   cL10, cS10, nBars)
+    funRow(12, "+ DXY",          cL11, cS11, nBars)
+    funRow(13, "orders placed",  cLOrders, cSOrders, nBars)
+
+    table.cell(fun, 0, 14, "closed trades", text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 14, str.tostring(strategy.closedtrades), text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 2, 14, "wins " + str.tostring(strategy.wintrades), text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 3, 14, strategy.closedtrades > 0 ? pctOf(strategy.wintrades, strategy.closedtrades) : "-",
+         text_color = color.gray, text_size = size.tiny)
+
+    // --- Target geometry: what the MFE distribution says ---------------------
+    table.cell(fun, 0, 15, "TARGET GEOMETRY", text_color = color.white, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 15, "count", text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 2, 15, "of " + str.tostring(nTrades), text_color = color.white, text_size = size.tiny)
+    table.cell(fun, 3, 15, "share", text_color = color.white, text_size = size.tiny)
+
+    zoneRow(16, "reached 1R", nHit1R)
+    zoneRow(17, "reached 2R", nHit2R)
+    zoneRow(18, "reached 3R", nHit3R)
+
+    table.cell(fun, 0, 19, "avg MFE (R)", text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(fun, 1, 19, nTrades > 0 ? str.tostring(sumMfeR / nTrades, "#.##") : "-", text_color = color.yellow, text_size = size.tiny)
+    table.cell(fun, 2, 19, "avg stop", text_color = color.gray, text_size = size.tiny)
+    table.cell(fun, 3, 19, nTrades > 0 ? str.tostring(sumStopDist / nTrades, format.mintick) : "-", text_size = size.tiny)
+
+    // Commission as a share of risk. Anything approaching 0.10R is a structural
+    // drag that no amount of signal tuning will overcome.
+    table.cell(fun, 0, 20, "cost per trade (R)", text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    float costR = sumRiskUsd > 0 ? sumComm / sumRiskUsd : na
+    table.cell(fun, 1, 20, na(costR) ? "-" : str.tostring(costR, "#.###"),
+         text_color = na(costR) ? color.gray : costR > 0.08 ? color.red : color.green, text_size = size.tiny)
+    table.cell(fun, 2, 20, "total $", text_color = color.gray, text_size = size.tiny)
+    table.cell(fun, 3, 20, str.tostring(sumComm, "#.##"), text_size = size.tiny)
+
+// ----- src/97-attribution.pine -----------------------------------------
+// =============================================================================
+//  97 - PERFORMANCE ATTRIBUTION
+// =============================================================================
+//  WHY THIS EXISTS
+//
+//  A profit factor of 0.998 across 378 trades does not mean "every trade is
+//  mediocre". It almost never does. It means a WINNING subset is being averaged
+//  with a LOSING subset until they cancel. The aggregate number hides that
+//  completely, and no amount of reading the source will reveal which is which -
+//  it depends entirely on the data.
+//
+//  So attribute it. Each row splits the SAME trades along one axis and reports
+//  net currency and hit rate per side. A row where the two halves differ sharply
+//  is worth more than any new entry concept, because removing a losing subset
+//  raises profit factor without touching the logic that works.
+//
+//  Read it as a hypothesis generator, not as permission to delete everything
+//  red: with ~190 round trips, a split into 10 buckets leaves ~19 trades each,
+//  which is thin. Treat a bucket as real only if the gap is large AND it
+//  survives on a second date range.
+//
+//  P&L per trade is taken as the EQUITY DELTA across the position, not from
+//  strategy.closedtrades.profit(). With partial exits one round trip produces
+//  two closed-trade records, so reading only the last one would silently drop
+//  the partial's contribution and every number here would be wrong.
+// =============================================================================
+
+// Bucket indices, paired so each row of the table is one axis.
+//  0/1 long / short          2/3 London / NY AM
+//  4/5 FVG / IFVG            6/7 swing sweep / Asian sweep
+//  8/9 low vol / high vol
+var array<int>   bTrades = array.new_int(10, 0)
+var array<int>   bWins   = array.new_int(10, 0)
+var array<float> bNet    = array.new_float(10, 0.0)
+
+// Context of the currently open trade, captured at fill.
+var float eqAtEntry = na
+var bool  tIsLong   = false
+var bool  tLondon   = false
+var bool  tNyAm     = false
+var bool  tIsIfvg   = false
+var bool  tIsAsia   = false
+var bool  tHiVol    = false
+
+bucketAdd(int idx, bool win, float p) =>
+    array.set(bTrades, idx, array.get(bTrades, idx) + 1)
+    array.set(bNet,    idx, array.get(bNet,    idx) + p)
+    if win
+        array.set(bWins, idx, array.get(bWins, idx) + 1)
+
+if justEntered
+    eqAtEntry := strategy.equity
+    tIsLong   := strategy.position_size > 0
+    tLondon   := inLondonKz
+    tNyAm     := inNyAmKz
+    tIsIfvg   := pendingIsIfvg
+    tIsAsia   := pendingIsAsia
+    tHiVol    := hiVol
+
+// posClosed is defined in 96-diagnostics.pine and fires once per round trip.
+if posClosed and not na(eqAtEntry)
+    float pnl = strategy.equity - eqAtEntry
+    bool  won = pnl > 0
+    bucketAdd(tIsLong ? 0 : 1, won, pnl)
+    if tLondon
+        bucketAdd(2, won, pnl)
+    if tNyAm
+        bucketAdd(3, won, pnl)
+    bucketAdd(tIsIfvg ? 5 : 4, won, pnl)
+    bucketAdd(tIsAsia ? 7 : 6, won, pnl)
+    bucketAdd(tHiVol ? 9 : 8, won, pnl)
+    eqAtEntry := na
+
+// --- Render -------------------------------------------------------------------
+var table att = table.new(position.bottom_left, 5, 7, border_width = 1,
+     frame_color = color.gray, frame_width = 1)
+
+attCell(int row, int col, string txt, color c) =>
+    table.cell(att, col, row, txt, text_color = c, text_size = size.tiny, text_halign = text.align_left)
+
+attRow(int row, string label, int iA, string nameA, int iB, string nameB) =>
+    int   tA = array.get(bTrades, iA)
+    int   tB = array.get(bTrades, iB)
+    float nA = array.get(bNet, iA)
+    float nB = array.get(bNet, iB)
+    attCell(row, 0, label, color.gray)
+    attCell(row, 1, nameA + " " + str.tostring(tA), color.gray)
+    attCell(row, 2, str.tostring(nA, "#.##"), nA > 0 ? color.green : color.red)
+    attCell(row, 3, nameB + " " + str.tostring(tB), color.gray)
+    attCell(row, 4, str.tostring(nB, "#.##"), nB > 0 ? color.green : color.red)
+
+if i_showFunnel and barstate.islast
+    attCell(0, 0, "ATTRIBUTION", color.white)
+    attCell(0, 1, "bucket A", color.white)
+    attCell(0, 2, "net $", color.white)
+    attCell(0, 3, "bucket B", color.white)
+    attCell(0, 4, "net $", color.white)
+    attRow(1, "direction", 0, "long",  1, "short")
+    attRow(2, "session",   2, "LDN",   3, "NY")
+    attRow(3, "zone",      4, "FVG",   5, "IFVG")
+    attRow(4, "sweep",     6, "swing", 7, "asian")
+    attRow(5, "vol regime",8, "low",   9, "high")
+    attCell(6, 0, "split thin - confirm on a 2nd range", color.gray)

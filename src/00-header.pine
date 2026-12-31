@@ -1,0 +1,71 @@
+//@version=6
+// =============================================================================
+//  ICT XAUUSD Scalper - v1
+// =============================================================================
+//  This file is a MODULE. Do not paste it into TradingView on its own.
+//  Run `npm run build` and paste dist/strategy.pine instead.
+//
+//  DESIGN CONSTRAINTS baked into this file (all verified against TradingView
+//  docs - see docs/RESEARCH.md for sources):
+//
+//   * v6 evaluates `and`/`or` LAZILY. Every ta.* call is therefore hoisted to
+//     global scope in 20-context.pine and referenced only by variable name.
+//     A ta.* call on the right of an `and` would silently skip bars and
+//     corrupt its own internal series state.
+//   * v6 default margin is 100 (was 0 in v5), so margin_long/short are set
+//     explicitly. Leaving them unset backtests at 1:1 and silently truncates
+//     orders that exceed equity.
+//   * `pyramiding` is set explicitly - the reference manual documents the
+//     default as 0 while the Properties UI shows "1 order", so never rely on it.
+//   * max_bars_back is set explicitly. ICT logic reads history conditionally
+//     off `var` levels, which otherwise throws "Pine cannot determine the
+//     referencing length of series".
+//   * use_bar_magnifier requires Premium or Ultimate. Without it the broker
+//     emulator guesses intrabar path from bar geometry, and when stop and
+//     target both sit inside one bar it frequently picks the favourable order.
+//     For a 1m/5m gold scalper a backtest without this is close to meaningless.
+// =============================================================================
+
+strategy(
+     title                           = "ICT XAUUSD Scalper v1",
+     shorttitle                      = "ICT-XAU-v1",
+     overlay                         = true,
+     initial_capital                 = 10000,
+     currency                        = currency.USD,
+     // Quantity is always computed in-code from risk and passed via qty=.
+     // percent_of_equity sizing behaves badly with gold's contract sizing.
+     default_qty_type                = strategy.fixed,
+     default_qty_value               = 1,
+     pyramiding                      = 0,
+     // ---------------------------------------------------------------------
+     //  COST MODEL - THE MOST IMPORTANT NUMBERS IN THE FILE.
+     //  Transaction cost dominates gold scalping. Most ICT scalping backtests
+     //  that look profitable are net-negative once honestly costed, and the
+     //  habit of leaving commission at zero is what hides it.
+     //
+     //  These four values are SUBSTITUTED AT BUILD TIME from profiles/*.json,
+     //  because Pine requires const values here and will not accept input.*().
+     //  Active profile for this file: {{PROFILE_LABEL}}
+     //  Run `npm run build` to regenerate every profile.
+     // ---------------------------------------------------------------------
+     commission_type                 = {{COMMISSION_TYPE}},
+     commission_value                = {{COMMISSION_VALUE}},
+     // slippage is in TICKS and applies to market and stop orders only, never
+     // to limit orders. Everything downstream reads syminfo.mintick at runtime
+     // rather than hardcoding, because gold feeds differ in decimal places.
+     slippage                        = {{SLIPPAGE}},
+     // Require price to trade THROUGH a limit before the emulator fills it,
+     // so limit entries are not filled on an exact wick touch.
+     backtest_fill_limits_assumption = 1,
+     // Honest research defaults: bar-close execution, next-bar-open fills.
+     process_orders_on_close         = false,
+     calc_on_every_tick              = false,
+     use_bar_magnifier               = true,
+     // Also build-time substituted: a gold CFD is leveraged (5.0 = 1:20), a spot
+     // crypto pair is not (100.0 = no leverage).
+     margin_long                     = {{MARGIN_LONG}},
+     margin_short                    = {{MARGIN_SHORT}},
+     max_bars_back                   = 2000,
+     max_boxes_count                 = 200,
+     max_lines_count                 = 200,
+     max_labels_count                = 200)

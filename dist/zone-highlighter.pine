@@ -1,0 +1,783 @@
+//@version=6
+// =============================================================================
+//  ZONE HIGHLIGHTER - order blocks, fair value gaps, inverse fair value gaps
+// =============================================================================
+//  A visual and alert tool, deliberately separate from the ICT strategy. It
+//  shares no logic with it: no liquidity sweeps, no CHoCH, no killzones, no
+//  dealing range.
+//
+//  ---------------------------------------------------------------------------
+//  ATTRIBUTION
+//  The order-block method here is a REIMPLEMENTATION of the approach used in
+//  "Volumized Order Blocks" by fluxchart (MPL-2.0). No code was copied - that
+//  script is MPL-licensed and copying it would bind this file to the same terms.
+//  Algorithms are not copyrightable; the specific expression is. What was worth
+//  taking is the IDEA, and it is a genuinely better idea than the textbook one:
+//
+//    An order block is not simply "the last opposing candle". It is the ORIGIN
+//    of the impulse - the bar holding the extreme of the leg that broke
+//    structure. Finding it means walking BACK through the leg from the break to
+//    the swing, not glancing one candle over your shoulder.
+//
+//  Deliberately NOT reproduced: the volumetric buy/sell split. It is that
+//  script's headline feature and it cannot work here - spot XAUUSD carries no
+//  real traded volume on TradingView, so those bars would be drawn from broker
+//  tick counts and would mean nothing.
+//  ---------------------------------------------------------------------------
+//
+//  MEMORY - WHY THE DETECTION LIVES ON THE CHART TIMEFRAME
+//
+//  The obvious design is to run detection inside request.security() and let it
+//  hand back the zone arrays. It reads beautifully and it exceeded TradingView's
+//  memory limit (RE10139) on every attempt, because request.security() returning
+//  a COLLECTION copies the array AND every object inside it once per chart bar,
+//  per requested timeframe. max_bars_back does not bound that. Shrinking the
+//  objects, the caps and the history buffer all helped and none of it was
+//  enough; the construct itself is the cost.
+//
+//  So nothing but NUMBERS crosses the timeframe boundary. Each source fetches
+//  six scalars per bar - OHLC, time and ATR of the last CONFIRMED higher
+//  timeframe bar - and the script keeps its own short rolling history of those
+//  bars in ordinary `var` arrays. A `var` array is ONE object for the whole
+//  script, not a copy per bar, so the cost stops scaling with chart length.
+//
+//  That is also what makes SIX sources affordable where three collections were
+//  not. Six scalar fetches are nothing; six collection fetches were fatal.
+//
+//  ---------------------------------------------------------------------------
+//  CLUTTER IS THE OTHER DESIGN PROBLEM. Detecting zones is easy; a chart
+//  carrying every zone from six sources forever is unreadable and therefore
+//  useless. Four mechanisms keep it legible:
+//    * a zone that price trades through becomes a BREAKER, then is removed
+//    * only zones within a set distance of price are drawn at all
+//    * a hard cap on how many are visible at once
+//    * oversized zones (relative to ATR) are rejected as noise, not levels
+// =============================================================================
+
+indicator("Zone Highlighter - OB / FVG / IFVG", shorttitle = "ZONES", overlay = true,
+     max_boxes_count = 100, max_labels_count = 50)
+
+// How many confirmed higher-timeframe bars each source remembers. Must exceed
+// both the pivot window (2 x swing length) and the impulse walk, with room to
+// spare. 200 floats x 5 arrays x 6 sources is a rounding error in memory terms -
+// the whole point of this design is that it does not grow with the chart.
+const int ROLL = 200
+const int WALK = 100
+
+// =============================================================================
+//  INPUTS
+// =============================================================================
+//  Blocks and gaps get INDEPENDENT timeframe lists, because they do not want the
+//  same ones. A block is a structural level and wants slower bars; a gap is a
+//  short-lived imbalance, often filled before a slow bar has even closed. One
+//  shared list forces a compromise that suits neither.
+//
+//  Defaults are the strategy as stated: blocks from 1H and 30m, gaps from 1H and
+//  15m. A slot switched off is not fetched, not stored and not drawn.
+// =============================================================================
+g_obtf = "Order block timeframes"
+i_obTf1 = input.timeframe("60",  "TF 1", group = g_obtf, inline = "o1")
+i_obOn1 = input.bool(true,  "on", group = g_obtf, inline = "o1")
+i_obTf2 = input.timeframe("30",  "TF 2", group = g_obtf, inline = "o2")
+i_obOn2 = input.bool(true,  "on", group = g_obtf, inline = "o2")
+i_obTf3 = input.timeframe("240", "TF 3", group = g_obtf, inline = "o3")
+i_obOn3 = input.bool(false, "on", group = g_obtf, inline = "o3")
+
+g_fvtf = "Gap timeframes (FVG / IFVG)"
+i_fvTf1 = input.timeframe("60", "TF 1", group = g_fvtf, inline = "f1")
+i_fvOn1 = input.bool(true,  "on", group = g_fvtf, inline = "f1")
+i_fvTf2 = input.timeframe("15", "TF 2", group = g_fvtf, inline = "f2")
+i_fvOn2 = input.bool(true,  "on", group = g_fvtf, inline = "f2")
+i_fvTf3 = input.timeframe("5",  "TF 3", group = g_fvtf, inline = "f3")
+i_fvOn3 = input.bool(false, "on", group = g_fvtf, inline = "f3",
+     tooltip = "The fastest source is by far the most numerous and is what turns " +
+               "a readable chart into a wall of boxes. Off by default.")
+i_useIfvg = input.bool(true, "Violated gaps become inverse gaps (IFVG)", group = g_fvtf)
+
+g_ob = "Order block detection"
+i_swingLen = input.int(10, "Swing length", minval = 3, maxval = 50, group = g_ob,
+     tooltip = "How far apart swing points must be. SMALLER finds more, smaller " +
+               "blocks; larger finds fewer, more structural ones.")
+i_maxAtrMult = input.float(3.5, "Reject blocks larger than (x ATR)", minval = 0.5, step = 0.5, group = g_ob,
+     tooltip = "A zone several ATR tall is not a level, it is a region. Rejecting " +
+               "them removes the boxes that swallow half the screen.")
+i_obEndMethod = input.string("Wick", "Zone invalidation", options = ["Wick", "Close"], group = g_ob,
+     tooltip = "Wick  = the zone breaks the moment price trades through it\n" +
+               "Close = the zone breaks only on a close through it (more forgiving)")
+i_showBreakers = input.bool(true, "Keep zones as breakers after they break", group = g_ob,
+     tooltip = "A broken zone flips polarity rather than dying - old support " +
+               "becomes resistance. Removed entirely once price passes it fully.")
+
+g_clean = "Chart legibility"
+i_nearAtr = input.float(10.0, "Only draw zones within (x ATR) of price", minval = 0.5, step = 0.5, group = g_clean)
+i_maxDraw = input.int(16, "Max zones drawn", minval = 1, maxval = 100, group = g_clean)
+i_maxOb  = input.int(2, "Order blocks kept per side", minval = 1, maxval = 6, group = g_clean, inline = "n")
+i_maxFvg = input.int(2, "Gaps kept per side", minval = 1, maxval = 6, group = g_clean, inline = "n",
+     tooltip = "Counted per side and PER SOURCE, so 2 means the last two bullish " +
+               "and two bearish - from each timeframe slot separately.")
+i_zoneMinAtr = input.float(0.10, "Minimum zone height (x ATR)", minval = 0.0, step = 0.05, group = g_clean)
+i_extendBars = input.int(20, "Extend zones right (bars)", minval = 1, group = g_clean)
+
+g_ema = "EMA ribbon"
+i_showEma = input.bool(true, "Show EMAs", group = g_ema)
+i_emaFast = input.int(4,  "Fast", minval = 1, group = g_ema, inline = "e")
+i_emaMid  = input.int(13, "Mid",  minval = 1, group = g_ema, inline = "e")
+i_emaSlow = input.int(75, "Slow", minval = 2, group = g_ema, inline = "e")
+
+g_osc = "Break vs reverse"
+i_trendLen = input.int(20, "Trend lookback (source timeframe bars)", minval = 2, maxval = 150, group = g_osc,
+     tooltip = "Measured on the ZONE'S OWN timeframe, not the chart's. A 1H block " +
+               "is judged against the 1H trend.")
+i_bosAge = input.int(3, "A gap counts as post-BOS within (bars)", minval = 0, maxval = 20, group = g_osc,
+     tooltip = "Order blocks always score this - they are created BY a break. " +
+               "This only decides which GAPS count as structurally backed.")
+i_mitigated = input.int(3, "Touches that count as used up", minval = 2, maxval = 20, group = g_osc,
+     tooltip = "Each visit consumes resting orders. Past this count the zone is " +
+               "scored as spent and loses a point.")
+i_rsiLen   = input.int(14, "RSI length", minval = 2, group = g_osc)
+i_rsiOs    = input.int(40, "oversold", minval = 1, maxval = 50, group = g_osc, inline = "r")
+i_rsiOb    = input.int(60, "overbought", minval = 50, maxval = 99, group = g_osc, inline = "r")
+i_stochLen = input.int(14, "Stochastic length", minval = 2, group = g_osc)
+i_stochK   = input.int(3, "%K", minval = 1, group = g_osc, inline = "s")
+i_stochD   = input.int(3, "%D", minval = 1, group = g_osc, inline = "s")
+i_stochOs  = input.int(25, "oversold", minval = 1, maxval = 50, group = g_osc, inline = "so")
+i_stochOb  = input.int(75, "overbought", minval = 50, maxval = 99, group = g_osc, inline = "so")
+i_minScore = input.int(3, "Score needed to call REVERSAL", minval = -2, maxval = 5, group = g_osc,
+     tooltip = "Range is -2 to 5: five reasons to hold, two demerits. 3 means a " +
+               "zone needs three clean reasons with nothing counting against it.")
+
+g_alert = "Alerts"
+i_alertOn    = input.bool(true, "Alert on first touch", group = g_alert)
+i_alertKinds = input.string("order blocks only", "Which zones alert", group = g_alert,
+     options = ["order blocks only", "all zones"],
+     tooltip = "TradingView STOPS an alert that fires more than 15 times in 3 " +
+               "minutes, with no automatic restart.")
+i_showLabels = input.bool(true, "Label touches", group = g_alert)
+i_showTable  = input.bool(true, "Status table", group = g_alert)
+
+// Colour carries DIRECTION, not zone kind: green/red for order blocks, light
+// blue/yellow for gaps. Kind is already legible from the box label, so spending
+// colour on it too would waste the one channel the eye reads fastest.
+g_col = "Colours"
+i_colObBull  = input.color(#4CAF50, "OB bullish",  group = g_col, inline = "c")
+i_colObBear  = input.color(#EF5350, "OB bearish",  group = g_col, inline = "c")
+i_colFvgBull = input.color(#81D4FA, "Gap bullish", group = g_col, inline = "c2")
+i_colFvgBear = input.color(#FFF176, "Gap bearish", group = g_col, inline = "c2")
+i_txtCol     = input.color(#000000, "Text", group = g_col)
+
+// =============================================================================
+//  CONTEXT - every ta.* call lives here
+//
+//  v6 evaluates and/or LAZILY. A ta.* call on the right of an `and` is skipped
+//  on bars where the left side is false, and these functions carry per-bar
+//  state, so skipping bars corrupts them silently with no error at all.
+// =============================================================================
+float atrV = ta.atr(10)
+
+float emaF = ta.ema(close, i_emaFast)
+float emaM = ta.ema(close, i_emaMid)
+float emaS = ta.ema(close, i_emaSlow)
+
+float rsiV   = ta.rsi(close, i_rsiLen)
+float kRaw   = ta.stoch(close, high, low, i_stochLen)
+float stochK = ta.sma(kRaw, i_stochK)
+float stochD = ta.sma(stochK, i_stochD)
+
+// =============================================================================
+//  TYPES
+// =============================================================================
+//  kind: 0 = order block, 1 = FVG, 2 = inverse FVG
+//
+//  imbal / bos are stamped at FORMATION and never change - they are facts about
+//  how the zone was made. touches / inside accumulate as price interacts with
+//  it. The distinction matters: quality is fixed, freshness is spent.
+type Zone
+    float top
+    float bot
+    int   left
+    bool  bull
+    bool  breaker
+    int   kind
+    bool  imbal   = false
+    bool  bos     = false
+    int   touches = 0
+    bool  inside  = false
+
+// One of these per SOURCE - a timeframe plus the kind it looks for. Everything a
+// source needs to detect zones without Pine's series machinery: a rolling window
+// of confirmed higher timeframe bars, the zones found so far, and the swing
+// state between them.
+//
+// The source carries its own timeframe and kind, so rendering, touch detection
+// and the status table iterate over one array of contexts instead of repeating
+// themselves once per slot.
+//
+// Newest bar is at index 0 throughout. That makes "the last N" a prefix rather
+// than a suffix, which is the operation this script performs constantly.
+type TfCtx
+    string tf
+    bool   ob
+    bool   on
+    array<float> os
+    array<float> hs
+    array<float> ls
+    array<float> cs
+    array<int>   ts
+    array<Zone>  bulls
+    array<Zone>  bears
+    float swingHi    = na
+    float swingLo    = na
+    int   swingHiAge = na
+    int   swingLoAge = na
+    bool  hiCrossed  = true
+    bool  loCrossed  = true
+    int   sinceBreak = na
+    int   trend      = 0
+
+newCtx(string tf, bool isOb, bool on) =>
+    TfCtx.new(tf = tf, ob = isOb, on = on,
+         os = array.new<float>(), hs = array.new<float>(), ls = array.new<float>(),
+         cs = array.new<float>(), ts = array.new<int>(),
+         bulls = array.new<Zone>(), bears = array.new<Zone>())
+
+// =============================================================================
+//  ZONE BOOKKEEPING
+// =============================================================================
+// Each source holds ONE kind, so a single cap per side is enough now. The
+// per-kind counting this used to need went away with the shared timeframe lists:
+// gaps can no longer crowd blocks out of a list they no longer share.
+prune(array<Zone> list, int cap) =>
+    if not na(list)
+        while array.size(list) > cap
+            array.pop(list)
+    na(list) ? 0 : array.size(list)
+
+// Did the leg that created this block leave a GAP behind it? A block formed by
+// price that stepped away cleanly - leaving unfilled space - was made by size
+// that did not wait for the other side. A block formed by an orderly grind was
+// not, and those are the ones that give way quietly.
+//
+// This is what can honestly be measured of "heavy volume": spot XAUUSD has no
+// real traded volume on TradingView, so the FOOTPRINT of aggression is available
+// where the aggression itself is not.
+legHasGap(TfCtx c, int span, bool up) =>
+    bool found = false
+    if span >= 2
+        for k = 1 to span - 1
+            // Chronological triple: k+1 older, k, k-1 newer.
+            if up ? array.get(c.ls, k - 1) > array.get(c.hs, k + 1) : array.get(c.ls, k + 1) > array.get(c.hs, k - 1)
+                found := true
+                break
+    found
+
+// Direction of the source's OWN timeframe, not the chart's. A 1H block should be
+// judged against the 1H trend; asking a 5m EMA whether a 1H block is with-trend
+// answers a different question than the one being posed.
+//   1 = up, -1 = down, 0 = not enough bars to say
+htfTrend(TfCtx c, int len) =>
+    int t = 0
+    if array.size(c.cs) > len
+        float nowC = array.get(c.cs, 0)
+        float thenC = array.get(c.cs, len)
+        t := nowC > thenC ? 1 : nowC < thenC ? -1 : 0
+    t
+
+// =============================================================================
+//  DETECTION - called once per CONFIRMED higher-timeframe bar
+//
+//  Mutating fields of an object passed as a parameter is allowed; what Pine
+//  forbids is REBINDING a global from inside a function (CE10088). A context
+//  object is therefore how per-source state travels into a function at all.
+// =============================================================================
+onHtfBar(TfCtx c, float o, float h, float l, float cl, int t, float atr) =>
+    array.unshift(c.os, o)
+    array.unshift(c.hs, h)
+    array.unshift(c.ls, l)
+    array.unshift(c.cs, cl)
+    array.unshift(c.ts, t)
+    if array.size(c.hs) > ROLL
+        array.pop(c.os)
+        array.pop(c.hs)
+        array.pop(c.ls)
+        array.pop(c.cs)
+        array.pop(c.ts)
+
+    if not na(c.sinceBreak)
+        c.sinceBreak := c.sinceBreak + 1
+
+    // The swing sits one index further from the front with every new bar.
+    if not na(c.swingHiAge)
+        c.swingHiAge := c.swingHiAge + 1
+    if not na(c.swingLoAge)
+        c.swingLoAge := c.swingLoAge + 1
+
+    int n = array.size(c.hs)
+
+    // --- ORDER BLOCKS: walk back to the origin of the impulse ---------------
+    // The break is the SIGNAL; the block is where the move STARTED. Scanning
+    // back from the break to the swing for the extreme bar is what separates
+    // this from the "last opposing candle" shorthand, which frequently marks a
+    // bar that had nothing to do with the move.
+    //
+    // The break is tracked even on a GAP source, because sinceBreak is what
+    // tells a gap whether structure broke around it. Only the block itself is
+    // withheld.
+    if n > 2 and not na(c.swingHi) and cl > c.swingHi and not c.hiCrossed
+        c.hiCrossed  := true
+        c.sinceBreak := 0
+        int span = math.min(math.min(nz(c.swingHiAge, 1), WALK), n - 1)
+        float bTop = array.get(c.hs, 1)
+        float bBot = array.get(c.ls, 1)
+        int   bLeft = array.get(c.ts, 1)
+        if span >= 1
+            for k = 1 to span
+                if array.get(c.ls, k) < bBot
+                    bBot  := array.get(c.ls, k)
+                    bTop  := array.get(c.hs, k)
+                    bLeft := array.get(c.ts, k)
+        float hgt = bTop - bBot
+        if c.ob and hgt <= atr * i_maxAtrMult and hgt >= atr * i_zoneMinAtr
+            array.unshift(c.bulls, Zone.new(bTop, bBot, bLeft, true, false, 0, legHasGap(c, span, true), true))
+            prune(c.bulls, i_maxOb)
+
+    if n > 2 and not na(c.swingLo) and cl < c.swingLo and not c.loCrossed
+        c.loCrossed  := true
+        c.sinceBreak := 0
+        int span = math.min(math.min(nz(c.swingLoAge, 1), WALK), n - 1)
+        float bTop = array.get(c.hs, 1)
+        float bBot = array.get(c.ls, 1)
+        int   bLeft = array.get(c.ts, 1)
+        if span >= 1
+            for k = 1 to span
+                if array.get(c.hs, k) > bTop
+                    bTop  := array.get(c.hs, k)
+                    bBot  := array.get(c.ls, k)
+                    bLeft := array.get(c.ts, k)
+        float hgt = bTop - bBot
+        if c.ob and hgt <= atr * i_maxAtrMult and hgt >= atr * i_zoneMinAtr
+            array.unshift(c.bears, Zone.new(bTop, bBot, bLeft, false, false, 0, legHasGap(c, span, false), true))
+            prune(c.bears, i_maxOb)
+
+    // --- SWINGS, registered AFTER the break test ----------------------------
+    // A pivot is only knowable i_swingLen bars after it happens - that is what a
+    // pivot IS. Registering after the break test stops a swing confirmed on this
+    // bar from retroactively satisfying a break that already happened.
+    if n > i_swingLen * 2
+        float pvHi = array.get(c.hs, i_swingLen)
+        float pvLo = array.get(c.ls, i_swingLen)
+        bool isHi = true
+        bool isLo = true
+        for k = 0 to i_swingLen * 2
+            if k != i_swingLen
+                if array.get(c.hs, k) >= pvHi
+                    isHi := false
+                if array.get(c.ls, k) <= pvLo
+                    isLo := false
+        if isHi
+            c.swingHi    := pvHi
+            c.swingHiAge := i_swingLen
+            c.hiCrossed  := false
+        if isLo
+            c.swingLo    := pvLo
+            c.swingLoAge := i_swingLen
+            c.loCrossed  := false
+
+    // --- FAIR VALUE GAPS -----------------------------------------------------
+    // Same box treatment as an order block: a gap is a level, and drawing it as
+    // a line while blocks get boxes makes the chart harder to read for no reason.
+    // A gap IS an imbalance, so that factor is trivially true for one; whether
+    // structure broke around it is the part that has to be looked up.
+    if not c.ob and n > 3
+        float gapUp = array.get(c.ls, 0) - array.get(c.hs, 2)
+        float gapDn = array.get(c.ls, 2) - array.get(c.hs, 0)
+        bool  midUp = array.get(c.cs, 1) > array.get(c.os, 1)
+        bool  nearBos = not na(c.sinceBreak) and c.sinceBreak <= i_bosAge
+        if gapUp > 0 and midUp and gapUp >= atr * i_zoneMinAtr and gapUp <= atr * i_maxAtrMult
+            array.unshift(c.bulls, Zone.new(array.get(c.ls, 0), array.get(c.hs, 2), array.get(c.ts, 2), true, false, 1, true, nearBos))
+            prune(c.bulls, i_maxFvg)
+        if gapDn > 0 and not midUp and gapDn >= atr * i_zoneMinAtr and gapDn <= atr * i_maxAtrMult
+            array.unshift(c.bears, Zone.new(array.get(c.ls, 2), array.get(c.hs, 0), array.get(c.ts, 2), false, false, 1, true, nearBos))
+            prune(c.bears, i_maxFvg)
+    n
+
+// =============================================================================
+//  TOUCH COUNTING - freshness is spent, so it has to be tracked
+//
+//  A touch is an EVENT, not a state. Price sitting inside a zone for forty bars
+//  is one touch, not forty, so each zone remembers whether it was already inside
+//  last bar. Without that, "fresh" would expire within a single visit.
+// =============================================================================
+markTouches(TfCtx c) =>
+    int fired = 0
+    if array.size(c.bulls) > 0
+        for k = 0 to array.size(c.bulls) - 1
+            Zone zb = array.get(c.bulls, k)
+            bool nowIn = high >= zb.bot and low <= zb.top
+            if nowIn and not zb.inside
+                zb.touches := zb.touches + 1
+                fired += 1
+            zb.inside := nowIn
+    if array.size(c.bears) > 0
+        for k = 0 to array.size(c.bears) - 1
+            Zone zs = array.get(c.bears, k)
+            bool nowIn = high >= zs.bot and low <= zs.top
+            if nowIn and not zs.inside
+                zs.touches := zs.touches + 1
+                fired += 1
+            zs.inside := nowIn
+    fired
+
+// =============================================================================
+//  LIFECYCLE: fresh -> breaker -> gone
+//
+//  This runs on every CHART bar, not on higher-timeframe closes. A 1H zone that
+//  gives way mid-hour has given way; waiting for the hour to close to say so
+//  would report the break up to an hour late.
+//
+//  A zone traded through has not stopped mattering, it has changed sides - old
+//  support is resistance - so its polarity flips rather than the zone dying. It
+//  is discarded only once price has passed it completely.
+// =============================================================================
+lifecycle(TfCtx c) =>
+    float bLo = i_obEndMethod == "Wick" ? low : math.min(open, close)
+    float bHi = i_obEndMethod == "Wick" ? high : math.max(open, close)
+
+    if array.size(c.bulls) > 0
+        for k = array.size(c.bulls) - 1 to 0
+            Zone z = array.get(c.bulls, k)
+            if not z.breaker
+                if bLo < z.bot
+                    z.breaker := true
+                    z.bull    := false
+                    if z.kind == 1 and i_useIfvg
+                        z.kind := 2
+            else
+                if high > z.top
+                    array.remove(c.bulls, k)
+
+    if array.size(c.bears) > 0
+        for k = array.size(c.bears) - 1 to 0
+            Zone z = array.get(c.bears, k)
+            if not z.breaker
+                if bHi > z.top
+                    z.breaker := true
+                    z.bull    := true
+                    if z.kind == 1 and i_useIfvg
+                        z.kind := 2
+            else
+                if low < z.bot
+                    array.remove(c.bears, k)
+    array.size(c.bulls) + array.size(c.bears)
+
+// =============================================================================
+//  SOURCES
+// =============================================================================
+// Requesting a timeframe FASTER than the chart is meaningless here - a 15m zone
+// cannot be hung on 1H bars that do not exist - so a too-fast source is clamped
+// up to the chart timeframe rather than silently producing nonsense.
+string tO1 = timeframe.in_seconds(i_obTf1) < timeframe.in_seconds() ? timeframe.period : i_obTf1
+string tO2 = timeframe.in_seconds(i_obTf2) < timeframe.in_seconds() ? timeframe.period : i_obTf2
+string tO3 = timeframe.in_seconds(i_obTf3) < timeframe.in_seconds() ? timeframe.period : i_obTf3
+string tF1 = timeframe.in_seconds(i_fvTf1) < timeframe.in_seconds() ? timeframe.period : i_fvTf1
+string tF2 = timeframe.in_seconds(i_fvTf2) < timeframe.in_seconds() ? timeframe.period : i_fvTf2
+string tF3 = timeframe.in_seconds(i_fvTf3) < timeframe.in_seconds() ? timeframe.period : i_fvTf3
+
+// Clamping makes collisions routine rather than exotic: on a 1H chart every slot
+// faster than 60 becomes 60. Two slots of the SAME KIND on one timeframe would
+// produce identical zones, so the later is dropped. Nothing is lost by that -
+// unlike the old shared-list design, the kinds no longer compete for slots, so a
+// dropped duplicate really is a duplicate.
+bool onO1 = i_obOn1
+bool onO2 = i_obOn2 and not (onO1 and tO2 == tO1)
+bool onO3 = i_obOn3 and not (onO1 and tO3 == tO1) and not (onO2 and tO3 == tO2)
+bool onF1 = i_fvOn1
+bool onF2 = i_fvOn2 and not (onF1 and tF2 == tF1)
+bool onF3 = i_fvOn3 and not (onF1 and tF3 == tF1) and not (onF2 and tF3 == tF2)
+
+var TfCtx cO1 = newCtx(tO1, true,  onO1)
+var TfCtx cO2 = newCtx(tO2, true,  onO2)
+var TfCtx cO3 = newCtx(tO3, true,  onO3)
+var TfCtx cF1 = newCtx(tF1, false, onF1)
+var TfCtx cF2 = newCtx(tF2, false, onF2)
+var TfCtx cF3 = newCtx(tF3, false, onF3)
+
+// One list to iterate, so rendering, touch detection and the status table are
+// written once rather than six times. Order matters: it is the priority order
+// for reporting a touch - blocks before gaps, slower before faster.
+var array<TfCtx> ctxs = array.from(cO1, cO2, cO3, cF1, cF2, cF3)
+
+// Six NUMBERS per source - nothing else crosses the timeframe boundary. The [1]
+// offset with lookahead_on is the non-repainting idiom: it returns the last
+// CONFIRMED higher timeframe bar, never the one still forming.
+[o1O, o1H, o1L, o1C, o1T, o1A] = request.security(syminfo.tickerid, tO1, [open[1], high[1], low[1], close[1], time[1], ta.atr(10)[1]], lookahead = barmerge.lookahead_on)
+[o2O, o2H, o2L, o2C, o2T, o2A] = request.security(syminfo.tickerid, tO2, [open[1], high[1], low[1], close[1], time[1], ta.atr(10)[1]], lookahead = barmerge.lookahead_on)
+[o3O, o3H, o3L, o3C, o3T, o3A] = request.security(syminfo.tickerid, tO3, [open[1], high[1], low[1], close[1], time[1], ta.atr(10)[1]], lookahead = barmerge.lookahead_on)
+[f1O, f1H, f1L, f1C, f1T, f1A] = request.security(syminfo.tickerid, tF1, [open[1], high[1], low[1], close[1], time[1], ta.atr(10)[1]], lookahead = barmerge.lookahead_on)
+[f2O, f2H, f2L, f2C, f2T, f2A] = request.security(syminfo.tickerid, tF2, [open[1], high[1], low[1], close[1], time[1], ta.atr(10)[1]], lookahead = barmerge.lookahead_on)
+[f3O, f3H, f3L, f3C, f3T, f3A] = request.security(syminfo.tickerid, tF3, [open[1], high[1], low[1], close[1], time[1], ta.atr(10)[1]], lookahead = barmerge.lookahead_on)
+
+// A new confirmed bar has arrived when its TIMESTAMP changes. Comparing
+// timestamps rather than counting chart bars is what keeps this correct across
+// weekends, holidays and gold's daily maintenance break.
+if onO1 and not na(o1T) and (na(o1T[1]) or o1T != o1T[1])
+    onHtfBar(cO1, o1O, o1H, o1L, o1C, o1T, o1A)
+if onO2 and not na(o2T) and (na(o2T[1]) or o2T != o2T[1])
+    onHtfBar(cO2, o2O, o2H, o2L, o2C, o2T, o2A)
+if onO3 and not na(o3T) and (na(o3T[1]) or o3T != o3T[1])
+    onHtfBar(cO3, o3O, o3H, o3L, o3C, o3T, o3A)
+if onF1 and not na(f1T) and (na(f1T[1]) or f1T != f1T[1])
+    onHtfBar(cF1, f1O, f1H, f1L, f1C, f1T, f1A)
+if onF2 and not na(f2T) and (na(f2T[1]) or f2T != f2T[1])
+    onHtfBar(cF2, f2O, f2H, f2L, f2C, f2T, f2A)
+if onF3 and not na(f3T) and (na(f3T[1]) or f3T != f3T[1])
+    onHtfBar(cF3, f3O, f3H, f3L, f3C, f3T, f3A)
+
+// Touches are counted BEFORE the lifecycle runs: a bar that breaks a zone has
+// also touched it, and that visit belongs on the record.
+for k = 0 to array.size(ctxs) - 1
+    TfCtx cw = array.get(ctxs, k)
+    if cw.on
+        markTouches(cw)
+        lifecycle(cw)
+        cw.trend := htfTrend(cw, i_trendLen)
+
+// =============================================================================
+//  RENDER
+// =============================================================================
+var array<box> drawnBoxes = array.new<box>()
+
+zoneColour(Zone z) =>
+    z.kind == 0 ? (z.bull ? i_colObBull : i_colObBear) : (z.bull ? i_colFvgBull : i_colFvgBear)
+
+zoneName(Zone z) =>
+    z.kind == 2 ? "IFVG" : z.kind == 1 ? "FVG" : "OB"
+
+clearDrawings() =>
+    if array.size(drawnBoxes) > 0
+        for k = 0 to array.size(drawnBoxes) - 1
+            box.delete(array.get(drawnBoxes, k))
+    array.clear(drawnBoxes)
+
+// Everything is redrawn on the last bar rather than accumulated as it happens.
+// Accumulating leaves boxes from zones that have since been removed or flipped,
+// and there is no cheap way to find and delete those later.
+drawList(array<Zone> list, string tfLabel) =>
+    int shown = 0
+    if not na(list) and array.size(list) > 0
+        for k = 0 to array.size(list) - 1
+            Zone z = array.get(list, k)
+            if array.size(drawnBoxes) >= i_maxDraw
+                break
+            // Distance to the NEARER EDGE, zero when price is inside the zone.
+            // Measuring this way rather than by polarity keeps it correct for a
+            // zone whose polarity has since flipped.
+            float dist = close > z.top ? close - z.top : z.bot > close ? z.bot - close : 0.0
+            bool near = dist <= atrV * i_nearAtr
+            bool kindOk = z.kind != 2 or i_useIfvg
+            bool stateOk = not z.breaker or i_showBreakers
+            if near and kindOk and stateOk
+                color c = zoneColour(z)
+                box bx = box.new(z.left, z.top, time + i_extendBars * (time - time[1]), z.bot,
+                     xloc = xloc.bar_time, extend = extend.none,
+                     bgcolor = color.new(c, z.breaker ? 88 : 78),
+                     border_color = color.new(c, z.breaker ? 60 : 30),
+                     border_width = 1,
+                     text = tfLabel + " " + zoneName(z) + (z.breaker ? " (breaker)" : ""),
+                     text_size = size.tiny, text_color = i_txtCol, text_halign = text.align_right)
+                array.push(drawnBoxes, bx)
+                shown += 1
+    shown
+
+// =============================================================================
+//  BREAK OR REVERSE
+//
+//  Whether a zone holds is mostly decided by HOW IT WAS MADE and HOW OFTEN IT
+//  HAS BEEN USED - not by an oscillator reading at the moment price arrives.
+//  The oscillators are one vote of five for that reason: they time the entry,
+//  they do not judge the level.
+//
+//  FIVE reasons it holds, one point each:
+//    T  trend      the zone agrees with its OWN timeframe's direction
+//    I  imbalance  the leg that made it left an unfilled gap behind
+//    B  structure  a swing break happened at or near its formation
+//    F  fresh      this is the first return to it
+//    M  momentum   the move into it is exhausted AND turning
+//
+//  TWO reasons it breaks, one point off each:
+//    x  counter-trend  the zone faces its own timeframe's direction
+//    u  used up        enough visits to have consumed the resting orders
+//
+//  NOT modelled: the liquidity grab - price spiking through a level to trigger
+//  stops before turning. It is a real effect and it is not knowable at the moment
+//  of touch; it is only identifiable afterwards, by which time the verdict has
+//  already been given. Anything claiming to predict it here would be inventing.
+//
+//  Structure (B) is a precondition rather than a discriminator for order blocks -
+//  every block in this script is created BY a break, so it always scores. It
+//  earns its point only among gaps, which can form anywhere.
+// =============================================================================
+bool rsiUp = rsiV < i_rsiOs and rsiV > rsiV[1]
+bool rsiDn = rsiV > i_rsiOb and rsiV < rsiV[1]
+bool stUp  = stochK < i_stochOs and stochK > stochD
+bool stDn  = stochK > i_stochOb and stochK < stochD
+
+// =============================================================================
+//  TOUCH DETECTION - for the alert and the label
+//
+//  Only the FIRST untouched zone entered on a bar is reported. Zones from six
+//  sources overlap constantly, and reporting each one would blow through the
+//  15-alerts-per-3-minutes ceiling inside a single candle.
+//
+//  A function cannot assign to a global in Pine (CE10088) - functions are
+//  instantiated per call site with their own local series, so such a write has
+//  no one meaning. The search is therefore pure: it RETURNS the zone it found,
+//  and every piece of state is updated at global scope below.
+// =============================================================================
+firstTouched(array<Zone> list) =>
+    Zone found = na
+    if not na(list) and array.size(list) > 0
+        for k = 0 to array.size(list) - 1
+            Zone z = array.get(list, k)
+            if not z.breaker and high >= z.bot and low <= z.top
+                found := z
+                break
+    found
+
+Zone   hit      = na
+string hitTf    = ""
+int    hitTrend = 0
+
+for k = 0 to array.size(ctxs) - 1
+    if not na(hit)
+        break
+    TfCtx ch = array.get(ctxs, k)
+    if ch.on
+        Zone zh = firstTouched(ch.bulls)
+        if na(zh)
+            zh := firstTouched(ch.bears)
+        if not na(zh)
+            hit      := zh
+            hitTf    := ch.tf
+            hitTrend := ch.trend
+
+// =============================================================================
+//  SCORING - must come BEFORE the latch below, which reads touchScore and
+//  touchCode. Pine resolves identifiers in source order at global scope, so a
+//  forward reference is a compile error, not a late binding.
+// =============================================================================
+// Every factor is guarded by not na(hit): with no touch there is nothing to
+// score, and an unguarded field read on a na object is a runtime error.
+bool fTrend   = not na(hit) and (hit.bull ? hitTrend ==  1 : hitTrend == -1)
+bool fAgainst = not na(hit) and (hit.bull ? hitTrend == -1 : hitTrend ==  1)
+bool fImbal   = not na(hit) and hit.imbal
+bool fBos     = not na(hit) and hit.bos
+// markTouches has already run this bar, so a first visit reads as 1, not 0.
+bool fFresh   = not na(hit) and hit.touches <= 1
+bool fMomo    = not na(hit) and (hit.bull ? (rsiUp or stUp) : (rsiDn or stDn))
+bool fUsedUp  = not na(hit) and hit.touches >= i_mitigated
+
+int touchScore = (fTrend ? 1 : 0) + (fImbal ? 1 : 0) + (fBos ? 1 : 0) + (fFresh ? 1 : 0) + (fMomo ? 1 : 0) - (fAgainst ? 1 : 0) - (fUsedUp ? 1 : 0)
+bool touchReversal = touchScore >= i_minScore
+
+// One letter per factor present, so the verdict can be audited at a glance
+// rather than taken on trust. Lower case marks the two demerits.
+string touchCode = (fTrend ? "T" : "") + (fImbal ? "I" : "") + (fBos ? "B" : "") +
+     (fFresh ? "F" : "") + (fMomo ? "M" : "") + (fAgainst ? "x" : "") + (fUsedUp ? "u" : "")
+
+var float  lastTouchTop = na
+var float  lastTouchBot = na
+var bool   touchFired = false
+var bool   touchBull  = false
+var int    touchKind  = 0
+var string touchTf    = ""
+var string touchSummary = "-"
+
+touchFired := false
+if not na(hit)
+    bool isNew = na(lastTouchTop) or hit.top != lastTouchTop or hit.bot != lastTouchBot
+    if isNew
+        touchFired   := true
+        touchBull    := hit.bull
+        touchKind    := hit.kind
+        touchTf      := hitTf
+        lastTouchTop := hit.top
+        lastTouchBot := hit.bot
+        touchSummary := hitTf + " " + (hit.kind == 0 ? "OB" : hit.kind == 1 ? "FVG" : "IFVG") +
+             " " + str.tostring(touchScore) + "/5 " + touchCode +
+             " " + (touchReversal ? "REV" : "BREAK") + " x" + str.tostring(hit.touches)
+
+// =============================================================================
+//  OUTPUT
+// =============================================================================
+plot(i_showEma ? emaF : na, "EMA fast", color = color.new(color.aqua, 0))
+plot(i_showEma ? emaM : na, "EMA mid",  color = color.new(color.orange, 0))
+plot(i_showEma ? emaS : na, "EMA slow", color = color.new(color.gray, 0), linewidth = 2)
+
+if barstate.islast
+    clearDrawings()
+    for k = 0 to array.size(ctxs) - 1
+        TfCtx cd = array.get(ctxs, k)
+        if cd.on
+            drawList(cd.bulls, cd.tf)
+            drawList(cd.bears, cd.tf)
+
+if i_showLabels and touchFired
+    label lb = label.new(bar_index, touchBull ? low : high,
+         touchTf + " " + (touchKind == 0 ? "OB" : touchKind == 1 ? "FVG" : "IFVG") + "\n" + str.tostring(touchScore) + "/5 " + touchCode + " " + (touchReversal ? "REV" : "BREAK"),
+         style = touchBull ? label.style_label_up : label.style_label_down,
+         color = color.new(touchReversal ? color.green : color.red, 20),
+         textcolor = i_txtCol, size = size.small)
+
+// What each source RESOLVED to, after clamping and dropping duplicates - not
+// what was typed into the settings. The bar count separates "no data" from "no
+// setup" when zones are missing rather than wrong.
+string srcTxt = ""
+string trendTxt = ""
+if i_showTable and barstate.islast
+    for k = 0 to array.size(ctxs) - 1
+        TfCtx ct = array.get(ctxs, k)
+        if ct.on
+            srcTxt := srcTxt + (srcTxt == "" ? "" : "\n") + ct.tf + " " + (ct.ob ? "OB" : "FVG") +
+                 " (" + str.tostring(array.size(ct.hs)) + ")"
+            trendTxt := trendTxt + (trendTxt == "" ? "" : "\n") +
+                 (ct.trend == 1 ? "up" : ct.trend == -1 ? "down" : "flat")
+
+var table st = table.new(position.top_right, 2, 7, border_width = 1, frame_color = color.gray, frame_width = 1)
+stRow(int r, string k, string v, color c) =>
+    table.cell(st, 0, r, k, text_color = color.gray, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, r, v, text_color = c, text_size = size.tiny, text_halign = text.align_left)
+
+if i_showTable and barstate.islast
+    stRow(0, "zones drawn", str.tostring(array.size(drawnBoxes)) + " of " + str.tostring(i_maxDraw), color.white)
+    stRow(1, "sources", srcTxt == "" ? "none active" : srcTxt, color.gray)
+    stRow(2, "trend", trendTxt == "" ? "-" : trendTxt, color.white)
+    stRow(3, "RSI", str.tostring(rsiV, "#.#") + (rsiV < i_rsiOs ? " oversold" : rsiV > i_rsiOb ? " overbought" : ""), rsiV < i_rsiOs ? color.lime : rsiV > i_rsiOb ? color.red : color.white)
+    stRow(4, "Stoch K/D", str.tostring(stochK, "#") + " / " + str.tostring(stochD, "#"), stochK < i_stochOs ? color.lime : stochK > i_stochOb ? color.red : color.white)
+    stRow(5, "last touch", touchSummary, color.yellow)
+    stRow(6, "ATR(10)", str.tostring(atrV, format.mintick), color.gray)
+
+// =============================================================================
+//  ALERT
+//
+//  alert() rather than alertcondition(), because alertcondition cannot take a
+//  series string and the live numbers are the point of the message.
+//  In TradingView: Alerts -> + -> Condition = this indicator -> "Any alert()
+//  function call".
+// =============================================================================
+bool kindAlertOk = i_alertKinds == "all zones" or touchKind == 0
+
+string msg = ""
+if touchFired
+    msg := (touchKind == 0 ? "ORDER BLOCK" : touchKind == 1 ? "FVG" : "INVERSE FVG") + " TOUCH"
+    msg := msg + " | " + (touchBull ? "demand (long bias)" : "supply (short bias)")
+    msg := msg + " | " + syminfo.ticker + " " + timeframe.period + " | source " + touchTf
+    msg := msg + " | zone " + str.tostring(lastTouchBot, format.mintick) + " - " + str.tostring(lastTouchTop, format.mintick)
+    msg := msg + " | price " + str.tostring(close, format.mintick)
+    msg := msg + " | score " + str.tostring(touchScore) + "/5 [" + touchCode + "]"
+    msg := msg + " | " + (fTrend ? "with trend" : fAgainst ? "COUNTER-TREND" : "trend unclear")
+    msg := msg + (fImbal ? ", imbalance" : "") + (fBos ? ", BOS" : "")
+    msg := msg + (fFresh ? ", FIRST touch" : ", touch " + str.tostring(na(hit) ? 0 : hit.touches))
+    msg := msg + (touchReversal ? " -> REVERSAL likely" : " -> BREAK likely, stand aside")
+
+if i_alertOn and touchFired and kindAlertOk
+    alert(msg, alert.freq_once_per_bar)

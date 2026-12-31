@@ -1,0 +1,91 @@
+// =============================================================================
+//  65 - HIGHER-TIMEFRAME ORDER BLOCK / BREAKER BLOCK  (optional filter)
+// =============================================================================
+//  Built from the confirmed HTF candles fetched in 20-context.pine. Default
+//  timeframe is 60 minutes while the strategy trades 5m, so a zone here is a
+//  coarse structural level the 5m entry must respect.
+//
+//  DEFINITIONS - stated explicitly because the community genuinely disagrees and
+//  a silent choice here would be untestable:
+//
+//   ORDER BLOCK (bullish): the last BEARISH HTF candle before a BULLISH candle
+//   that CLOSES ABOVE that bearish candle's high. Requiring a close beyond the
+//   extreme is the displacement test - it is unambiguous and, unlike an ATR
+//   multiple, adds no parameter to fit.
+//   Zone = the origin candle's full high-low range.
+//
+//   BREAKER BLOCK (bullish): a BEARISH order block that price has closed ABOVE,
+//   flipping polarity into support. This is the same mechanic as an inverse FVG,
+//   one timeframe up. Other sources define breakers via the sweep that preceded
+//   the displacement instead; that variant is NOT implemented here.
+//
+//  Both are FILTERS, so both can only reduce trade count. Default is off.
+// =============================================================================
+
+// --- Order blocks ------------------------------------------------------------
+var float obUpLo = na
+var float obUpHi = na
+var bool  obUpLive = false
+
+var float obDnLo = na
+var float obDnHi = na
+var bool  obDnLive = false
+
+// Only evaluate on an HTF rollover - otherwise the same candle pair would
+// re-register the zone on every 5m bar inside the HTF bar.
+bool obUpNew = htfNewBar and not na(hzC2) and hzC2 < hzO2 and hzC1 > hzO1 and hzC1 > hzH2
+bool obDnNew = htfNewBar and not na(hzC2) and hzC2 > hzO2 and hzC1 < hzO1 and hzC1 < hzL2
+
+if obUpNew
+    obUpLo   := hzL2
+    obUpHi   := hzH2
+    obUpLive := true
+
+if obDnNew
+    obDnLo   := hzL2
+    obDnHi   := hzH2
+    obDnLive := true
+
+// --- Breaker blocks: an order block that failed and flipped -------------------
+var float brUpLo = na
+var float brUpHi = na
+var bool  brUpLive = false
+
+var float brDnLo = na
+var float brDnHi = na
+var bool  brDnLive = false
+
+// A bearish OB closed through to the upside becomes bullish support.
+if obDnLive and not na(obDnHi) and close > obDnHi
+    brUpLo   := obDnLo
+    brUpHi   := obDnHi
+    brUpLive := true
+    obDnLive := false
+
+// A bullish OB closed through to the downside becomes bearish resistance.
+if obUpLive and not na(obUpLo) and close < obUpLo
+    brDnLo   := obUpLo
+    brDnHi   := obUpHi
+    brDnLive := true
+    obUpLive := false
+
+// A breaker dies once price closes back through it the other way.
+if brUpLive and not na(brUpLo) and close < brUpLo
+    brUpLive := false
+if brDnLive and not na(brDnHi) and close > brDnHi
+    brDnLive := false
+
+// --- Active zone for the selected mode ---------------------------------------
+// Resolved here so 90-entries only has to ask "is my entry price inside it?".
+float zoneTol = atr14 * i_htfZoneTol
+
+bool  zoneOff = i_htfZoneMode == "off"
+bool  zoneIsOb = i_htfZoneMode == "order block"
+
+float zUpLo = zoneIsOb ? obUpLo : brUpLo
+float zUpHi = zoneIsOb ? obUpHi : brUpHi
+bool  zUpLive = zoneIsOb ? obUpLive : brUpLive
+
+float zDnLo = zoneIsOb ? obDnLo : brDnLo
+float zDnHi = zoneIsOb ? obDnHi : brDnHi
+bool  zDnLive = zoneIsOb ? obDnLive : brDnLive

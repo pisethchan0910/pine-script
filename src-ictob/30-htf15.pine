@@ -1,0 +1,481 @@
+// =============================================================================
+//  30 - 15mn ICT ORDERBLOCK LIQUIDITY
+// =============================================================================
+//  Runs once per CONFIRMED 15m bar, against a short rolling history of 15m bars
+//  kept in `var` arrays (one object for the whole script, so memory does not
+//  grow with chart length).
+//
+//  ORDER OF WORK ON EACH NEW 15m BAR - the order is the logic:
+//    a. push the bar into the rolling history
+//    b. advance PENDING OB candidates: fail, validate on BOS, or move the OB
+//       candle forward to the latest down/up-close candle before the BOS
+//    c. invalidate ACTIVE OBs that the 15m bar traded/closed through
+//    d. test this bar for a liquidity SWEEP against the pools as they stood
+//       coming in -> a sweep is the ONLY thing that creates an OB candidate
+//    e. only now register any newly confirmed 15m swing as a new pool
+//  Doing (e) before (d) would let a level sweep itself on the bar it appears.
+//
+//  STEP 1  OB valid only if a sweep initiated it. A sellside sweep (wick below
+//          an SSL level, close back above) opens a BULLISH candidate whose OB
+//          is the last down-close candle in the leg into the sweep. Mirror for
+//          bearish. An OB is never created any other way.
+//          Buy vs sell %: tick volume of up-close vs down-close 15m bars from
+//          the OB candle through the BOS bar.
+//  STEP 2  The candidate becomes a valid OB only when a later 15m bar CLOSES
+//          beyond the most recent 15m swing on the far side of the sweep (BOS).
+//          It is dropped if price closes back beyond the swept level first, or
+//          if no BOS arrives within i_maxSweepToBos bars.
+//  STEP 3  BSL = unswept 15m swing highs, SSL = unswept 15m swing lows, plus
+//          the previous day high/low. Levels within tolerance are tagged EQH /
+//          EQL - resting stops cluster at equal highs and lows.
+//
+//  VOLUME NOTE: OANDA:XAUUSD volume is a broker TICK COUNT, not traded
+//  contracts. The buy/sell split is therefore a measure of tick activity on
+//  up vs down bars, not of real order flow. On a feed with no volume at all
+//  the label reads "vol n/a" rather than inventing a number.
+// =============================================================================
+
+const int ROLL = 120
+const int SWING_HIST = 10
+
+type OB
+    int   dir
+    float top
+    float bot
+    int   tOb
+    int   tSweep
+    float sweepPx
+    float bosLvl
+    int   tBosSwing
+    int   tBos
+    float buyV = 0.0
+    float sellV = 0.0
+    int   age = 0
+    int   id = 0
+    bool  used = false
+    bool  dead = false
+    box   bx
+    line  bosLn
+    label bosLb
+
+type Liq
+    float px
+    int   t
+    bool  eq = false
+    line  ln
+    label lb
+
+// --- Funnel counters (read by 95-diagnostics) --------------------------------
+var int cSweep   = 0
+var int cCand    = 0
+var int cValid   = 0
+var int cTooBig  = 0
+var int cTap     = 0
+var int cMss     = 0
+var int cFvg     = 0
+var int cRrFail  = 0
+var int cOrders  = 0
+var int cFills   = 0
+
+// --- Rolling 15m history, index 0 = most recent confirmed bar ----------------
+var array<float> hOs = array.new<float>()
+var array<float> hHs = array.new<float>()
+var array<float> hLs = array.new<float>()
+var array<float> hCs = array.new<float>()
+var array<float> hVs = array.new<float>()
+var array<int>   hTs = array.new<int>()
+
+// Recent 15m swings, newest first - BOS levels are chosen from these.
+var array<float> swHiPx = array.new<float>()
+var array<int>   swHiT  = array.new<int>()
+var array<float> swLoPx = array.new<float>()
+var array<int>   swLoT  = array.new<int>()
+
+// Liquidity pools, newest first.
+var array<Liq> bslPools = array.new<Liq>()
+var array<Liq> sslPools = array.new<Liq>()
+
+// Order blocks: one pending candidate per side, a short list of active ones.
+var OB pendBull = na
+var OB pendBear = na
+var array<OB> bullObs = array.new<OB>()
+var array<OB> bearObs = array.new<OB>()
+var int obSeq = 0
+
+// Previous-day liquidity, consumed once per day by a 15m wick through it.
+var bool pdHTaken = false
+var bool pdLTaken = false
+
+// Finished drawings, recycled oldest-first so the 300-object budget never runs
+// out on a long 1m chart.
+var array<box>   oldBoxes  = array.new<box>()
+var array<line>  oldLines  = array.new<line>()
+var array<label> oldLabels = array.new<label>()
+const int OLD_CAP = 120
+
+// Events this bar (read by plots / alerts)
+bool newBullOb = false
+bool newBearOb = false
+
+// =============================================================================
+//  Helpers. Functions may mutate arrays and object fields, never rebind a
+//  global (CE10088), so all control state is updated at global scope below.
+// =============================================================================
+keepBox(box b) =>
+    if not na(b)
+        array.push(oldBoxes, b)
+        if array.size(oldBoxes) > OLD_CAP
+            box.delete(array.shift(oldBoxes))
+
+keepLine(line l) =>
+    if not na(l)
+        array.push(oldLines, l)
+        if array.size(oldLines) > OLD_CAP
+            line.delete(array.shift(oldLines))
+
+keepLabel(label l) =>
+    if not na(l)
+        array.push(oldLabels, l)
+        if array.size(oldLabels) > OLD_CAP
+            label.delete(array.shift(oldLabels))
+
+obText(OB o) =>
+    float tot = o.buyV + o.sellV
+    string vol = "vol n/a"
+    if tot > 0
+        float bp = math.round(o.buyV / tot * 100.0)
+        vol := "Buy " + str.tostring(bp, "#") + "% / Sell " + str.tostring(100.0 - bp, "#") + "%"
+    "15m " + (o.dir == 1 ? "Bull" : "Bear") + " OB #" + str.tostring(o.id) + "  " + vol
+
+// Stop drawing an OB forward and hand its drawings to the recycler.
+retireOb(OB o, int tEnd) =>
+    if not na(o)
+        o.dead := true
+        if not na(o.bx)
+            box.set_right(o.bx, tEnd)
+            box.set_bgcolor(o.bx, color.new(color.gray, 88))
+            box.set_border_color(o.bx, color.new(color.gray, 60))
+            keepBox(o.bx)
+        keepLine(o.bosLn)
+        keepLabel(o.bosLb)
+
+// Remove one OB from an active list by id (used once its setup is taken).
+dropOb(array<OB> list, int id, int tEnd) =>
+    if not na(list) and array.size(list) > 0
+        for k = array.size(list) - 1 to 0
+            OB o = array.get(list, k)
+            if o.id == id
+                retireOb(o, tEnd)
+                array.remove(list, k)
+                break
+
+// A swept pool keeps a dotted stub up to the sweep, then is recycled.
+retirePool(Liq p, int tEnd) =>
+    if not na(p.ln)
+        line.set_x2(p.ln, tEnd)
+        line.set_extend(p.ln, extend.none)
+        line.set_style(p.ln, line.style_dotted)
+        keepLine(p.ln)
+    if not na(p.lb)
+        label.delete(p.lb)
+
+drawPool(Liq p, bool isBsl) =>
+    if i_showLiq
+        color c = isBsl ? i_colBsl : i_colSsl
+        string tx = isBsl ? (p.eq ? "EQH" : "BSL") : (p.eq ? "EQL" : "SSL")
+        p.ln := line.new(p.t, p.px, p.t + 1, p.px, xloc = xloc.bar_time, extend = extend.right, color = c, style = line.style_dashed, width = 1)
+        p.lb := label.new(p.t, p.px, tx, xloc = xloc.bar_time, style = isBsl ? label.style_label_down : label.style_label_up, color = color.new(c, 100), textcolor = c, size = size.tiny)
+
+// Add a swing as a pool; tag EQH/EQL when it sits on an existing pool.
+addPool(array<Liq> pools, float px, int t, bool isBsl) =>
+    Liq p = Liq.new(px = px, t = t)
+    if not na(pools) and array.size(pools) > 0
+        for k = 0 to array.size(pools) - 1
+            Liq q = array.get(pools, k)
+            if math.abs(q.px - px) <= i_eqTicks * tick
+                p.eq := true
+                if not q.eq
+                    q.eq := true
+                    if not na(q.lb)
+                        label.set_text(q.lb, isBsl ? "EQH" : "EQL")
+    drawPool(p, isBsl)
+    array.unshift(pools, p)
+    if array.size(pools) > i_liqCap
+        Liq gone = array.pop(pools)
+        line.delete(gone.ln)
+        label.delete(gone.lb)
+
+drawOb(OB o) =>
+    if i_showOb
+        color c = o.dir == 1 ? i_colBull : i_colBear
+        // A solid outlined rectangle from the OB candle to the current bar,
+        // label in the top-left corner so it never covers price inside the zone.
+        o.bx := box.new(left = o.tOb, top = o.top, right = o.tBos, bottom = o.bot, xloc = xloc.bar_time, border_color = color.new(c, 0), border_width = i_obBorderW, border_style = line.style_solid, bgcolor = c, text = obText(o), text_size = size.small, text_color = color.new(c, 0), text_halign = text.align_left, text_valign = text.align_top)
+        color bc = o.dir == 1 ? color.new(#089981, 0) : color.new(#f23645, 0)
+        o.bosLn := line.new(o.tBosSwing, o.bosLvl, o.tBos, o.bosLvl, xloc = xloc.bar_time, color = bc, width = 1)
+        int mid = o.tBosSwing + (o.tBos - o.tBosSwing) / 2
+        o.bosLb := label.new(mid, o.bosLvl, "BOS", xloc = xloc.bar_time, style = o.dir == 1 ? label.style_label_down : label.style_label_up, color = color.new(bc, 100), textcolor = bc, size = size.tiny)
+
+sweepMark(int t, float px, bool isLow) =>
+    if i_showOb
+        label l = label.new(t, px, "$", xloc = xloc.bar_time, style = isLow ? label.style_label_up : label.style_label_down, color = isLow ? color.new(#089981, 20) : color.new(#f23645, 20), textcolor = color.white, size = size.tiny, tooltip = isLow ? "Sellside liquidity sweep" : "Buyside liquidity sweep")
+        keepLabel(l)
+
+// Most recent swing in `pxs` beyond `ref` (above when up, below when down).
+// Returns the index, or -1.
+swingBeyond(array<float> pxs, float ref, bool up) =>
+    int found = -1
+    if not na(pxs) and array.size(pxs) > 0
+        for k = 0 to array.size(pxs) - 1
+            float p = array.get(pxs, k)
+            if (up and p > ref) or (not up and p < ref)
+                found := k
+                break
+    found
+
+// Index of the most recent down-close (dir 1) or up-close (dir -1) 15m bar
+// within the look-back, or -1.
+obCandle(int dir) =>
+    int found = -1
+    int n = math.min(i_obLegLook, array.size(hCs) - 1)
+    if n >= 0
+        for k = 0 to n
+            float c = array.get(hCs, k)
+            float o = array.get(hOs, k)
+            if (dir == 1 and c < o) or (dir == -1 and c > o)
+                found := k
+                break
+    found
+
+obTopOf(int k) =>
+    i_obZone == "Wick" ? array.get(hHs, k) : math.max(array.get(hOs, k), array.get(hCs, k))
+
+obBotOf(int k) =>
+    i_obZone == "Wick" ? array.get(hLs, k) : math.min(array.get(hOs, k), array.get(hCs, k))
+
+// =============================================================================
+//  Previous-day liquidity resets when the day rolls.
+// =============================================================================
+if not na(pdH) and (na(pdH[1]) or pdH != pdH[1])
+    pdHTaken := false
+if not na(pdL) and (na(pdL[1]) or pdL != pdL[1])
+    pdLTaken := false
+
+// =============================================================================
+//  Per confirmed 15m bar
+// =============================================================================
+if newHtfBar
+    // --- a. history ---------------------------------------------------------
+    array.unshift(hOs, hO)
+    array.unshift(hHs, hH)
+    array.unshift(hLs, hL)
+    array.unshift(hCs, hC)
+    array.unshift(hVs, nz(hV))
+    array.unshift(hTs, hT)
+    if array.size(hOs) > ROLL
+        array.pop(hOs)
+        array.pop(hHs)
+        array.pop(hLs)
+        array.pop(hCs)
+        array.pop(hVs)
+        array.pop(hTs)
+
+    float vb = nz(hV)
+    bool upBar = hC > hO
+    bool dnBar = hC < hO
+
+    // --- b. pending bullish candidate ---------------------------------------
+    if not na(pendBull)
+        pendBull.age := pendBull.age + 1
+        if upBar
+            pendBull.buyV := pendBull.buyV + vb
+        else if dnBar
+            pendBull.sellV := pendBull.sellV + vb
+        if hC < pendBull.sweepPx
+            // Closed back below the swept low: the sweep failed.
+            pendBull := na
+        else if hC > pendBull.bosLvl
+            float sz = pendBull.top - pendBull.bot
+            if sz > 0 and sz <= i_obMaxAtr * hA
+                obSeq += 1
+                pendBull.id   := obSeq
+                pendBull.tBos := hT
+                drawOb(pendBull)
+                array.unshift(bullObs, pendBull)
+                if array.size(bullObs) > i_obCap
+                    retireOb(array.pop(bullObs), hT)
+                cValid += 1
+                newBullOb := true
+            else
+                cTooBig += 1
+            pendBull := na
+        else if pendBull.age > i_maxSweepToBos
+            pendBull := na
+        else if dnBar
+            // A later down-close candle before the BOS is the true last
+            // opposing candle: the OB moves forward to it.
+            pendBull.tOb   := hT
+            pendBull.top   := obTopOf(0)
+            pendBull.bot   := obBotOf(0)
+            pendBull.buyV  := 0.0
+            pendBull.sellV := vb
+
+    // --- b. pending bearish candidate ---------------------------------------
+    if not na(pendBear)
+        pendBear.age := pendBear.age + 1
+        if upBar
+            pendBear.buyV := pendBear.buyV + vb
+        else if dnBar
+            pendBear.sellV := pendBear.sellV + vb
+        if hC > pendBear.sweepPx
+            pendBear := na
+        else if hC < pendBear.bosLvl
+            float sz = pendBear.top - pendBear.bot
+            if sz > 0 and sz <= i_obMaxAtr * hA
+                obSeq += 1
+                pendBear.id   := obSeq
+                pendBear.tBos := hT
+                drawOb(pendBear)
+                array.unshift(bearObs, pendBear)
+                if array.size(bearObs) > i_obCap
+                    retireOb(array.pop(bearObs), hT)
+                cValid += 1
+                newBearOb := true
+            else
+                cTooBig += 1
+            pendBear := na
+        else if pendBear.age > i_maxSweepToBos
+            pendBear := na
+        else if upBar
+            pendBear.tOb   := hT
+            pendBear.top   := obTopOf(0)
+            pendBear.bot   := obBotOf(0)
+            pendBear.buyV  := vb
+            pendBear.sellV := 0.0
+
+    // --- c. invalidate active OBs -------------------------------------------
+    float invLo = i_obInval == "Wick" ? hL : hC
+    float invHi = i_obInval == "Wick" ? hH : hC
+    if array.size(bullObs) > 0
+        for k = array.size(bullObs) - 1 to 0
+            OB o = array.get(bullObs, k)
+            if invLo < o.bot
+                retireOb(o, hT)
+                array.remove(bullObs, k)
+    if array.size(bearObs) > 0
+        for k = array.size(bearObs) - 1 to 0
+            OB o = array.get(bearObs, k)
+            if invHi > o.top
+                retireOb(o, hT)
+                array.remove(bearObs, k)
+
+    // --- d. sweeps -----------------------------------------------------------
+    // Sellside: every SSL pool this bar's wick traded through is consumed; the
+    // sweep is VALID if the bar closed back above at least one of them.
+    bool sslSwept = false
+    if array.size(sslPools) > 0
+        for k = array.size(sslPools) - 1 to 0
+            Liq p = array.get(sslPools, k)
+            if hL < p.px
+                if hC > p.px or not i_sweepClose
+                    sslSwept := true
+                retirePool(p, hT)
+                array.remove(sslPools, k)
+    if i_usePd and not pdLTaken and not na(pdL) and hL < pdL
+        pdLTaken := true
+        if hC > pdL or not i_sweepClose
+            sslSwept := true
+
+    bool bslSwept = false
+    if array.size(bslPools) > 0
+        for k = array.size(bslPools) - 1 to 0
+            Liq p = array.get(bslPools, k)
+            if hH > p.px
+                if hC < p.px or not i_sweepClose
+                    bslSwept := true
+                retirePool(p, hT)
+                array.remove(bslPools, k)
+    if i_usePd and not pdHTaken and not na(pdH) and hH > pdH
+        pdHTaken := true
+        if hC < pdH or not i_sweepClose
+            bslSwept := true
+
+    // Sellside sweep -> bullish OB candidate. BOS level = most recent 15m swing
+    // high still above this close (the lower high the sweep leg came from).
+    if sslSwept
+        cSweep += 1
+        sweepMark(hT, hL, true)
+        int bi = swingBeyond(swHiPx, hC, true)
+        int ki = obCandle(1)
+        if bi >= 0 and ki >= 0
+            pendBull := OB.new(dir = 1, top = obTopOf(ki), bot = obBotOf(ki), tOb = array.get(hTs, ki), tSweep = hT, sweepPx = hL, bosLvl = array.get(swHiPx, bi), tBosSwing = array.get(swHiT, bi))
+            for j = 0 to ki
+                float cj = array.get(hCs, j)
+                float oj = array.get(hOs, j)
+                if cj > oj
+                    pendBull.buyV := pendBull.buyV + array.get(hVs, j)
+                else if cj < oj
+                    pendBull.sellV := pendBull.sellV + array.get(hVs, j)
+            cCand += 1
+
+    if bslSwept
+        cSweep += 1
+        sweepMark(hT, hH, false)
+        int bi = swingBeyond(swLoPx, hC, false)
+        int ki = obCandle(-1)
+        if bi >= 0 and ki >= 0
+            pendBear := OB.new(dir = -1, top = obTopOf(ki), bot = obBotOf(ki), tOb = array.get(hTs, ki), tSweep = hT, sweepPx = hH, bosLvl = array.get(swLoPx, bi), tBosSwing = array.get(swLoT, bi))
+            for j = 0 to ki
+                float cj = array.get(hCs, j)
+                float oj = array.get(hOs, j)
+                if cj > oj
+                    pendBear.buyV := pendBear.buyV + array.get(hVs, j)
+                else if cj < oj
+                    pendBear.sellV := pendBear.sellV + array.get(hVs, j)
+            cCand += 1
+
+    // --- e. new 15m swings -> liquidity pools --------------------------------
+    int L = i_htfPiv
+    if array.size(hHs) > 2 * L
+        float cH = array.get(hHs, L)
+        float cL = array.get(hLs, L)
+        int   cT = array.get(hTs, L)
+        bool isHi = true
+        bool isLo = true
+        for k = 0 to 2 * L
+            if k != L
+                float hk = array.get(hHs, k)
+                float lk = array.get(hLs, k)
+                // Newer bars (k < L) must be strictly beyond; older may tie.
+                if k < L
+                    isHi := isHi and hk < cH
+                    isLo := isLo and lk > cL
+                else
+                    isHi := isHi and hk <= cH
+                    isLo := isLo and lk >= cL
+        if isHi
+            addPool(bslPools, cH, cT, true)
+            array.unshift(swHiPx, cH)
+            array.unshift(swHiT, cT)
+            if array.size(swHiPx) > SWING_HIST
+                array.pop(swHiPx)
+                array.pop(swHiT)
+        if isLo
+            addPool(sslPools, cL, cT, false)
+            array.unshift(swLoPx, cL)
+            array.unshift(swLoT, cT)
+            if array.size(swLoPx) > SWING_HIST
+                array.pop(swLoPx)
+                array.pop(swLoT)
+
+// --- Keep active OB boxes running to the current bar -------------------------
+if array.size(bullObs) > 0
+    for k = 0 to array.size(bullObs) - 1
+        OB o = array.get(bullObs, k)
+        if not na(o.bx)
+            box.set_right(o.bx, time)
+if array.size(bearObs) > 0
+    for k = 0 to array.size(bearObs) - 1
+        OB o = array.get(bearObs, k)
+        if not na(o.bx)
+            box.set_right(o.bx, time)

@@ -1,0 +1,50 @@
+// =============================================================================
+//  50 - LIQUIDITY SWEEPS (stop hunt / turtle soup)
+//
+//  A sweep is deliberately kept SEPARABLE from a break: the break test in
+//  40-structure uses CLOSE, so "price closed through the level" (BOS) and
+//  "price wicked through the level and closed back" (sweep) are mutually
+//  exclusive events on the same bar. Using highs/lows for both would conflate
+//  them and the strategy could never tell a reversal from a continuation.
+// =============================================================================
+
+// Sellside liquidity taken: wick below the swing low, close back above it.
+bool sweepLo = not na(lastSwingLo) and low  < lastSwingLo and close > lastSwingLo
+// Buyside liquidity taken: wick above the swing high, close back below it.
+bool sweepHi = not na(lastSwingHi) and high > lastSwingHi and close < lastSwingHi
+
+// Asian-range sweeps are tracked separately - running the Asian high or low is
+// the classic London/NY opening move and is a stronger signal than an ordinary
+// swing sweep.
+bool sweepAsiaLo = not na(asiaLoFinal) and low  < asiaLoFinal and close > asiaLoFinal
+bool sweepAsiaHi = not na(asiaHiFinal) and high > asiaHiFinal and close < asiaHiFinal
+
+bool sweptLow  = sweepLo or sweepAsiaLo
+bool sweptHigh = sweepHi or sweepAsiaHi
+
+// --- Arm the setup for a bounded window -------------------------------------
+// A sweep alone is not a trade. It arms the setup; structure then has
+// i_sweepLookback bars to shift, otherwise the sweep is discarded.
+var int  barsSinceSweepLo = 100000
+var int  barsSinceSweepHi = 100000
+var float sweepLoPrice = na
+var float sweepHiPrice = na
+
+barsSinceSweepLo := sweptLow  ? 0 : barsSinceSweepLo + 1
+barsSinceSweepHi := sweptHigh ? 0 : barsSinceSweepHi + 1
+
+// Remember WHICH pool was taken, so performance can later be attributed to
+// Asian-range sweeps versus ordinary swing sweeps. They are different setups
+// and there is no reason to assume they perform alike.
+var bool sweepLoWasAsia = false
+var bool sweepHiWasAsia = false
+
+if sweptLow
+    sweepLoPrice    := low
+    sweepLoWasAsia  := sweepAsiaLo
+if sweptHigh
+    sweepHiPrice    := high
+    sweepHiWasAsia  := sweepAsiaHi
+
+bool sweepLoArmed = barsSinceSweepLo <= i_sweepLookback
+bool sweepHiArmed = barsSinceSweepHi <= i_sweepLookback

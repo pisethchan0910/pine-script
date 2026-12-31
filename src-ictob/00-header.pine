@@ -1,0 +1,54 @@
+//@version=6
+// =============================================================================
+//  15mn ICT Orderblock Liquidity  +  1mn ICT Entry
+// =============================================================================
+//  This file is a MODULE. Do not paste it into TradingView on its own.
+//  Run `npm run build` and paste dist/ictob-<profile>.pine instead.
+//
+//  A top-down model in one script, run on a 1-MINUTE chart:
+//
+//  15mn ICT ORDERBLOCK LIQUIDITY  (context - 30-htf15.pine)
+//    1. Order block, valid ONLY if a liquidity sweep initiated it, with a
+//       buy vs sell tick-volume split in percent.
+//    2. After the OB forms, a 15m close-based break of structure (BOS)
+//       validates it. No BOS in time = no OB.
+//    3. Buy-side (BSL) and sell-side (SSL) liquidity marked as lines.
+//
+//  1mn ICT ENTRY  (execution - 40-ltf1m.pine, 50-orders.pine)
+//    1. Price taps a valid 15m OB -> 1m market structure shift (MSS) -> 1m
+//       FVG -> limit order at the FVG's 50% line. Stop beyond the 15m OB,
+//       target the opposite 15m liquidity, minimum R:R enforced.
+//
+//  Shares the cost model with the main scalper (profiles/*.json) and nothing
+//  else. The same v6 constraints apply - see src/00-header.pine and
+//  docs/RESEARCH.md for why each strategy() argument is set explicitly.
+// =============================================================================
+
+strategy(
+     title                           = "15mn ICT OB Liquidity + 1mn ICT Entry",
+     shorttitle                      = "ICT-OB-15/1",
+     overlay                         = true,
+     initial_capital                 = 10000,
+     currency                        = currency.USD,
+     // Quantity is computed in-code from risk and passed via qty=.
+     default_qty_type                = strategy.fixed,
+     default_qty_value               = 1,
+     pyramiding                      = 0,
+     // COST MODEL - substituted at build time from profiles/*.json, because
+     // Pine requires const values here and will not accept input.*().
+     // Active profile for this file: {{PROFILE_LABEL}}
+     commission_type                 = {{COMMISSION_TYPE}},
+     commission_value                = {{COMMISSION_VALUE}},
+     slippage                        = {{SLIPPAGE}},
+     // Entries are limits at the FVG 50% line: require price to trade THROUGH
+     // the limit before it fills, never an exact wick touch.
+     backtest_fill_limits_assumption = 1,
+     process_orders_on_close         = false,
+     calc_on_every_tick              = false,
+     use_bar_magnifier               = true,
+     margin_long                     = {{MARGIN_LONG}},
+     margin_short                    = {{MARGIN_SHORT}},
+     max_bars_back                   = 2000,
+     max_boxes_count                 = 300,
+     max_lines_count                 = 300,
+     max_labels_count                = 300)

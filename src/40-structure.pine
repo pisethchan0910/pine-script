@@ -1,0 +1,74 @@
+// =============================================================================
+//  40 - MARKET STRUCTURE (BOS / CHoCH) + PREMIUM/DISCOUNT
+// =============================================================================
+//  THE BUG THIS FILE EXISTS TO AVOID
+//
+//  The obvious implementation is:
+//      bosUp = ta.crossover(close, lastSwingHigh)
+//
+//  That is wrong, and wrong in a way that looks fine on a chart. ta.crossover
+//  is defined as `a[1] <= b[1] and a > b`. lastSwingHigh is a MUTATING var.
+//  The instant a NEW swing high is registered at a level BELOW the current
+//  close, b drops beneath a with zero price movement, and crossover fires a
+//  fabricated break on that bar. On gold with a short pivot length this fires
+//  constantly and inflates every backtest built on it.
+//
+//  The fix is an explicit one-shot LATCH, tested BEFORE the level is updated:
+//    - a level can only be broken once (`highBroken` guards it),
+//    - the guard resets only when a genuinely new pivot is registered,
+//    - the break test is sequenced ahead of the level update within the bar.
+// =============================================================================
+
+var float lastSwingHi = na
+var float lastSwingLo = na
+var int   lastSwingHiBar = na
+var int   lastSwingLoBar = na
+var bool  hiBroken = true
+var bool  loBroken = true
+
+// --- 1. Test the break against the level as it stood coming into this bar ----
+bool bosUp   = not hiBroken and not na(lastSwingHi) and close > lastSwingHi
+bool bosDown = not loBroken and not na(lastSwingLo) and close < lastSwingLo
+
+// --- 2. Classify against the PREVAILING trend, before trend is updated -------
+// `trend` is a var, so reading it here yields last bar's value.
+//
+// DISPLACEMENT: the break candle must show real intent. Body against ATR, not
+// range - a long wick with a small body is indecision, and a one-tick poke
+// through a swing high is not a change of character. bodySize and atr14 are both
+// hoisted in 20-context, so lazy and/or cannot starve them here.
+var int trend = 0
+bool dispOk = not i_requireDisp or bodySize >= atr14 * i_dispBodyAtr
+
+bool chochUp   = bosUp   and trend == -1 and dispOk
+bool chochDown = bosDown and trend ==  1 and dispOk
+
+// --- 3. Latch the break ------------------------------------------------------
+if bosUp
+    hiBroken := true
+    trend    := 1
+if bosDown
+    loBroken := true
+    trend    := -1
+
+// --- 4. Only now register any newly confirmed pivot --------------------------
+// bar_index - i_swingLen is where the pivot actually happened. It is recorded
+// for drawing and for stop placement, but the SIGNAL is owned by this bar.
+if not na(pivotHi)
+    lastSwingHi    := pivotHi
+    lastSwingHiBar := bar_index - i_swingLen
+    hiBroken       := false
+if not na(pivotLo)
+    lastSwingLo    := pivotLo
+    lastSwingLoBar := bar_index - i_swingLen
+    loBroken       := false
+
+// --- Premium / discount ------------------------------------------------------
+// A zero-parameter filter: the dealing range is simply the current swing range,
+// and equilibrium is its midpoint. Buying only in discount and selling only in
+// premium is the cheapest useful ICT filter there is - nothing to overfit.
+float rangeHi = lastSwingHi
+float rangeLo = lastSwingLo
+float equilib = na(rangeHi) or na(rangeLo) ? na : (rangeHi + rangeLo) / 2.0
+bool  inDiscount = not na(equilib) and close < equilib
+bool  inPremium  = not na(equilib) and close > equilib

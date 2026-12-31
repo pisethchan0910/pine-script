@@ -1,0 +1,24 @@
+{
+  "name": "ict-xauusd-scalper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ICT / Smart Money Concepts scalping strategy for XAUUSD, written in Pine Script v6 with a Node build + offline verification toolchain.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "lint": "node tools/lint.mjs",
+    "lint:selftest": "node tools/selftest.mjs",
+    "check": "node tools/build.mjs && node tools/lint.mjs && node tools/selftest.mjs && node tools/backtest/selftest.mjs",
+    "copy": "npm run check && node tools/copy.mjs xauusd",
+    "copy:xauusd": "npm run check && node tools/copy.mjs xauusd",
+    "copy:paxg": "npm run check && node tools/copy.mjs paxg",
+    "bt": "node tools/backtest/run.mjs",
+    "bt:selftest": "node tools/backtest/selftest.mjs",
+    "copy:zones": "npm run check && node tools/copy.mjs zone-highlighter.pine",
+    "copy:ictob": "npm run check && node tools/copy.mjs xauusd ictob",
+    "copy:ictob:paxg": "npm run check && node tools/copy.mjs paxg ictob"
+  }
+}

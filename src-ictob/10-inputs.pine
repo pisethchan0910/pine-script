@@ -1,0 +1,64 @@
+// =============================================================================
+//  10 - INPUTS
+// =============================================================================
+
+g_htf = "15mn order block"
+i_htf           = input.timeframe("15", "Higher timeframe", group = g_htf)
+i_htfPiv        = input.int(3, "15m swing length (bars each side)", minval = 1, maxval = 10, group = g_htf)
+i_sweepClose    = input.bool(true, "Sweep must close back inside the level", group = g_htf,
+     tooltip = "On: a valid sweep wicks through a liquidity level and the same 15m bar closes back on the other side. Off: any wick through counts.")
+i_obLegLook     = input.int(10, "Bars searched back for the OB candle", minval = 1, maxval = 50, group = g_htf)
+i_maxSweepToBos = input.int(20, "Max 15m bars from sweep to BOS", minval = 1, maxval = 100, group = g_htf)
+i_obZone        = input.string("Wick", "OB zone", options = ["Wick", "Body"], group = g_htf)
+i_obInval       = input.string("Close", "OB invalidated by 15m", options = ["Wick", "Close"], group = g_htf)
+i_obMaxAtr      = input.float(3.5, "Max OB height (x 15m ATR)", minval = 0.5, step = 0.5, group = g_htf)
+i_obCap         = input.int(3, "Active OBs kept per side", minval = 1, maxval = 10, group = g_htf)
+
+g_liq = "15mn liquidity (BSL / SSL)"
+i_liqCap        = input.int(5, "Liquidity levels kept per side", minval = 1, maxval = 15, group = g_liq)
+i_eqTicks       = input.int(20, "Equal high / low tolerance (ticks)", minval = 0, group = g_liq)
+i_usePd         = input.bool(true, "Use previous day high / low as liquidity", group = g_liq)
+
+g_sr = "1H / 4H support & resistance"
+i_srShow  = input.bool(true, "Show support / resistance", group = g_sr)
+i_srTf1   = input.timeframe("60", "Timeframe A", group = g_sr, inline = "srA")
+i_srOn1   = input.bool(true, "on", group = g_sr, inline = "srA")
+i_srTf2   = input.timeframe("240", "Timeframe B", group = g_sr, inline = "srB")
+i_srOn2   = input.bool(true, "on", group = g_sr, inline = "srB")
+i_srPiv   = input.int(5, "Swing length (bars each side)", minval = 1, maxval = 20, group = g_sr,
+     tooltip = "A resistance is a swing high with this many lower highs on each side; a support is the mirror. Larger = fewer, more significant levels. A level is confirmed this many bars after the swing.")
+i_srCount = input.int(2, "Unbroken levels shown per side", minval = 1, maxval = 5, group = g_sr)
+i_srBreak = input.string("Close", "Level broken by", options = ["Close", "Wick"], group = g_sr,
+     tooltip = "Judged on the level's own timeframe. Close: a 1H/4H candle CLOSES beyond the level. Wick: any trade beyond it. A broken level is removed and the next older unbroken one takes its place.")
+i_colRes  = input.color(color.new(#ff9800, 0), "Resistance", group = g_sr, inline = "srC")
+i_colSup  = input.color(color.new(#00bcd4, 0), "Support", group = g_sr, inline = "srC")
+
+g_ltf = "1mn ICT entry"
+i_ltfPiv        = input.int(2, "1m swing length (bars each side)", minval = 1, maxval = 10, group = g_ltf)
+i_reqDisp       = input.bool(true, "MSS needs a displacement candle", group = g_ltf)
+i_dispAtr       = input.float(1.0, "Displacement body >= x 1m ATR", minval = 0.1, step = 0.1, group = g_ltf)
+i_fvgMinTicks   = input.int(5, "Min 1m FVG size (ticks)", minval = 0, group = g_ltf)
+i_tapToMss      = input.int(30, "Max 1m bars from OB tap to MSS", minval = 1, group = g_ltf)
+i_mssToFvg      = input.int(5, "Max 1m bars from MSS to FVG", minval = 0, group = g_ltf)
+
+g_ord = "Orders"
+i_riskPct       = input.float(0.5, "Risk per trade (% of equity)", minval = 0.01, maxval = 5.0, step = 0.05, group = g_ord)
+i_slBufTicks    = input.int(10, "Stop buffer beyond the 15m OB (ticks)", minval = 0, group = g_ord)
+i_slBeyondSweep = input.bool(true, "Stop also beyond the sweep wick", group = g_ord,
+     tooltip = "The sweep wick that created the OB can reach past the OB candle. On: the stop sits past whichever is further, so the swept low/high protects the trade.")
+i_minRR         = input.float(2.0, "Min R:R to opposite liquidity", minval = 0.5, step = 0.1, group = g_ord)
+i_cancelBars    = input.int(30, "Cancel unfilled limit after (1m bars)", minval = 1, group = g_ord)
+
+g_sty = "Style"
+i_showOb    = input.bool(true, "15m OB boxes + sweep + BOS", group = g_sty)
+i_obBorderW = input.int(2, "OB rectangle border width", minval = 1, maxval = 4, group = g_sty)
+i_showLiq   = input.bool(true, "15m BSL / SSL lines", group = g_sty)
+i_showMss   = input.bool(true, "1m MSS", group = g_sty)
+i_showFvg   = input.bool(true, "1m FVG + 50% line", group = g_sty)
+i_showTrade = input.bool(true, "Entry / stop / target", group = g_sty)
+i_showTable = input.bool(true, "Signal funnel table", group = g_sty)
+i_colBull   = input.color(color.new(#089981, 80), "Bull OB", group = g_sty, inline = "ob")
+i_colBear   = input.color(color.new(#f23645, 80), "Bear OB", group = g_sty, inline = "ob")
+i_colBsl    = input.color(color.new(#f23645, 20), "BSL", group = g_sty, inline = "lq")
+i_colSsl    = input.color(color.new(#089981, 20), "SSL", group = g_sty, inline = "lq")
+i_colFvg    = input.color(color.new(#2962ff, 80), "1m FVG", group = g_sty)

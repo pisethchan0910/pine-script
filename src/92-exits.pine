@@ -1,0 +1,100 @@
+// =============================================================================
+//  92 - EXIT MANAGEMENT (breakeven move, time exit)
+// =============================================================================
+//  The stop and both targets are attached in 90-entries.pine AT ORDER TIME with
+//  from_entry, so the position is protected from the instant it fills. This file
+//  only MODIFIES a live position: it moves the stop after a partial fills, and
+//  optionally times a stalled trade out.
+//
+//  Re-issuing strategy.exit() with the SAME id replaces the existing order
+//  rather than adding one, which is what makes an in-place stop move possible.
+//
+//  Why a breakeven move matters here specifically: at a sub-33% win rate the
+//  trades that travel most of the way to target and then reverse are the ones
+//  that decide the system. With a single fixed target they are full losses. Bank
+//  a partial, move to breakeven, and they become scratches - which changes the
+//  expectancy without touching the entry logic or shrinking the sample.
+// =============================================================================
+
+var float aStop     = na       // live stop, may be moved to breakeven
+var float aTp2      = na       // runner target
+var float aEntry    = na       // actual fill price
+var float aRisk     = na       // 1R in price terms, from the ACTUAL fill
+var int   aBar      = na       // bar the position opened
+var bool  aIsLong   = false
+var bool  partialDone = false
+
+// --- Capture the real fill ---------------------------------------------------
+// R is recomputed from strategy.position_avg_price rather than reused from the
+// order's intended price, because a limit can fill at a slightly better level
+// and every downstream R figure would otherwise be subtly wrong.
+if justEntered
+    aEntry      := strategy.position_avg_price
+    aStop       := pendingStop
+    aIsLong     := strategy.position_size > 0
+    aBar        := bar_index
+    partialDone := false
+    aRisk       := math.abs(aEntry - nz(aStop, aEntry))
+    aTp2        := aIsLong ? aEntry + aRisk * (i_usePartial ? i_runnerR : i_rr) : aEntry - aRisk * (i_usePartial ? i_runnerR : i_rr)
+
+// --- Detect the partial fill --------------------------------------------------
+// Position size shrank but did not reach zero: the first target filled.
+bool sizeShrank = strategy.position_size != 0 and math.abs(strategy.position_size) < math.abs(strategy.position_size[1])
+bool partialJustFilled = i_usePartial and not partialDone and sizeShrank
+
+if partialJustFilled
+    partialDone := true
+    if i_moveBeAfter and not na(aEntry)
+        aStop := aEntry
+
+// --- Runner trail -------------------------------------------------------------
+// Only engages once the partial is banked (or immediately when partials are off),
+// so the initial risk is never tightened before the trade has proved anything.
+// The stop RATCHETS - math.max for longs, math.min for shorts - so it can only
+// ever move in the favourable direction. A trail that can loosen is not a trail.
+bool trailing  = i_trailMode != "off"
+bool mayManage = strategy.position_size != 0 and (partialDone or not i_usePartial)
+
+if mayManage and trailing
+    if aIsLong
+        float candL = i_trailMode == "atr" ? high - atr14 * i_trailAtr : lastSwingLo
+        if not na(candL)
+            aStop := math.max(nz(aStop, candL), candL)
+    else
+        float candS = i_trailMode == "atr" ? low + atr14 * i_trailAtr : lastSwingHi
+        if not na(candS)
+            aStop := math.min(nz(aStop, candS), candS)
+
+// --- Re-issue the runner leg --------------------------------------------------
+// Touched only when something actually changed: a breakeven move or an active
+// trail. Otherwise the orders placed at entry time already say the right thing.
+//
+// When trailing, the fixed limit is deliberately OMITTED - capping a trailed
+// runner at a fixed R defeats the reason for trailing in the first place, which
+// is to keep the tail of the MFE distribution.
+bool needsReissue = mayManage and ((partialDone and i_moveBeAfter) or trailing)
+
+if needsReissue and not na(aStop)
+    if aIsLong
+        if trailing
+            strategy.exit("L-x2", from_entry = "L", stop = aStop,
+                 alert_message = alertJson("close_long", nz(aEntry, close), aStop, nz(aTp2, close), math.abs(strategy.position_size)))
+        else if not na(aTp2)
+            strategy.exit("L-x2", from_entry = "L", stop = aStop, limit = aTp2,
+                 alert_message = alertJson("close_long", nz(aEntry, close), aStop, aTp2, math.abs(strategy.position_size)))
+    else
+        if trailing
+            strategy.exit("S-x2", from_entry = "S", stop = aStop,
+                 alert_message = alertJson("close_short", nz(aEntry, close), aStop, nz(aTp2, close), math.abs(strategy.position_size)))
+        else if not na(aTp2)
+            strategy.exit("S-x2", from_entry = "S", stop = aStop, limit = aTp2,
+                 alert_message = alertJson("close_short", nz(aEntry, close), aStop, aTp2, math.abs(strategy.position_size)))
+
+// --- Time exit ---------------------------------------------------------------
+// With pyramiding = 0 a single stalled trade blocks every setup behind it, so a
+// trade that has gone nowhere is costly in opportunity terms even when its P&L
+// is flat. Off by default so it can be measured on its own.
+bool timedOut = i_maxBarsInTrade > 0 and strategy.position_size != 0 and not na(aBar) and (bar_index - aBar) >= i_maxBarsInTrade
+if timedOut
+    strategy.close_all(comment = "time exit",
+         alert_message = alertJson(aIsLong ? "close_long" : "close_short", nz(aEntry, close), nz(aStop, close), nz(aTp2, close), math.abs(strategy.position_size)))

@@ -1,0 +1,21 @@
+{
+  "name": "xauusd",
+  "label": "Gold CFD (OANDA:XAUUSD and similar) - LIVE / TRADING",
+  "reference_symbol": "OANDA:XAUUSD",
+  "notes": [
+    "This is the profile you paste onto the chart you actually trade.",
+    "commission_value is HALF the typical round-turn spread per ounce, charged",
+    "per side, so a round turn costs ~2x this. Do NOT also widen entries by the",
+    "spread - that double-counts the cost. Against a 1-3 USD scalp target,",
+    "0.30 USD round turn is already 10-30% of gross edge before slippage.",
+    "No real traded volume exists on this feed, so the order-flow filter is",
+    "inert here regardless of the input setting - see src/70-orderflow.pine."
+  ],
+  "vars": {
+    "COMMISSION_TYPE": "strategy.commission.cash_per_contract",
+    "COMMISSION_VALUE": "0.15",
+    "SLIPPAGE": "3",
+    "MARGIN_LONG": "5.0",
+    "MARGIN_SHORT": "5.0"
+  }
+}

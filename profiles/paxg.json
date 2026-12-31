@@ -1,0 +1,36 @@
+{
+  "name": "paxg",
+  "label": "BINANCE:PAXGUSDT - BACKTEST / RESEARCH ONLY",
+  "reference_symbol": "BINANCE:PAXGUSDT",
+  "notes": [
+    "Research proxy only. Never trade this profile.",
+    "WHY IT EXISTS: PAX Gold is a token where 1 PAXG = 1 fine troy ounce, and it",
+    "trades on a real exchange order book - so unlike any gold CFD it has REAL",
+    "traded volume. That makes it the only venue where the order-flow half of",
+    "this project can be studied at all.",
+    "",
+    "COST REALITY: Binance spot taker fee is 0.1% (0.075% with the BNB discount).",
+    "At ~4,076 USD/oz that is ~4.08 USD per side, ~8.16 USD round turn PER OUNCE",
+    "- several times a typical scalp target. A scalping backtest run with these",
+    "fees will be deeply negative, and correctly so. That is not a bug in the",
+    "strategy; it is why nobody scalps gold on spot-exchange taker fees.",
+    "",
+    "HOW TO READ RESULTS: to ask 'does the price-action edge exist', build this",
+    "profile and accept the fee drag, OR build the xauusd profile and run it on",
+    "the PAXGUSDT chart to see the same price action costed as a CFD. The second",
+    "is the more useful comparison; the first is the honest cost of this venue.",
+    "",
+    "TRANSFER CAVEATS: PAXG trades 24/7 while gold does not (use the 'Mimic gold",
+    "trading hours' input), tracks spot at a premium/discount, and its volume is",
+    "that of a small crypto-native market - NOT the gold market that prices",
+    "XAUUSD. Volume signals validated here cannot be executed on XAUUSD, which",
+    "has no volume at all."
+  ],
+  "vars": {
+    "COMMISSION_TYPE": "strategy.commission.percent",
+    "COMMISSION_VALUE": "0.1",
+    "SLIPPAGE": "2",
+    "MARGIN_LONG": "100.0",
+    "MARGIN_SHORT": "100.0"
+  }
+}

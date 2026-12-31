@@ -1,0 +1,352 @@
+// =============================================================================
+//  10 - INPUTS
+// =============================================================================
+
+// --- Structure ---------------------------------------------------------------
+g_struct = "Market structure"
+i_swingLen = input.int(5, "Swing pivot length", minval = 2, maxval = 50, group = g_struct,
+     tooltip = "Bars either side of a pivot. A pivot cannot be KNOWN until this " +
+               "many bars have elapsed after it, so all signals derived from it " +
+               "are acted on at the DETECTION bar, never backdated to the pivot.")
+
+// DISPLACEMENT QUALITY - now OFF by default, against expectation.
+// The argument for it is sound: a one-tick poke through a swing high is not a
+// change of character, so requiring the break candle's BODY to clear an ATR
+// fraction should raise quality. Local backtesting says otherwise. Turning it
+// OFF raised profit factor 1.44 -> 1.67 AND grew the sample 27 -> 32 trades, and
+// the gain held in BOTH halves of the data. It was filtering out good trades,
+// not bad ones. Kept as an input because the reasoning may hold on another
+// instrument or timeframe - but the default follows the measurement.
+i_requireDisp = input.bool(false, "Require displacement on the break", group = g_struct)
+i_dispBodyAtr = input.float(0.5, "Minimum break body (x ATR)", minval = 0.0, step = 0.1, group = g_struct)
+
+// --- Higher-timeframe bias ---------------------------------------------------
+g_htf = "Higher-timeframe bias"
+i_useHtfBias = input.bool(true, "Require HTF bias agreement", group = g_htf)
+i_htf        = input.timeframe("15", "Bias timeframe", group = g_htf)
+i_htfEmaLen  = input.int(50, "Bias EMA length", minval = 2, group = g_htf)
+
+// --- Sessions ----------------------------------------------------------------
+// ICT killzones are defined in NEW YORK wall-clock time. Passing an explicit
+// "America/New_York" timezone to time() makes US DST transitions correct
+// automatically; hardcoding UTC offsets breaks twice a year, and breaks
+// differently again during the ~3 weeks when US and UK DST are desynced.
+g_sess = "Sessions (New York time)"
+i_useKillzones = input.bool(true, "Trade only inside killzones", group = g_sess)
+i_useLondonKZ  = input.bool(true, "London killzone", group = g_sess)
+i_londonKZ     = input.session("0200-0500", "London window", group = g_sess)
+i_useNyAmKZ    = input.bool(true, "New York AM killzone", group = g_sess)
+// NOTE: the NY AM end time is genuinely disputed between ICT sources
+// (07:00-09:00 per innercircletrader.net, 07:00-10:00 elsewhere). Left as an
+// input rather than hardcoded.
+i_nyAmKZ       = input.session("0700-1000", "New York AM window", group = g_sess)
+
+// The Asian RANGE is a different object from the Asian killzone and is much
+// wider. Every liquidity level derived from it moves when this changes, so it
+// is its own explicit input.
+i_asiaRange = input.session("2000-0200", "Asian range window", group = g_sess)
+
+// XAUUSD has a daily maintenance break and a Sunday open gap. On OANDA the
+// documented week is Sun-Fri 18:05-16:59 New York. Guard a window wider than
+// the documented hole so no setup straddles it.
+i_avoidBreak   = input.bool(true, "Block trades around the daily break", group = g_sess)
+i_breakWindow  = input.session("1655-1815", "Daily break guard", group = g_sess)
+
+// Backtesting on BINANCE:PAXGUSDT means backtesting a 24/7 instrument in order to
+// draw conclusions about one that closes. Weekend PAXG bars are thin, crypto-driven
+// and have no XAUUSD counterpart, so leaving them in inflates the sample with price
+// action you could never have traded. This clips the series to gold's own week:
+// Sunday 18:05 ET through Friday 16:59 ET.
+i_mimicGoldHours = input.bool(true, "Mimic gold trading hours (for 24/7 proxies)", group = g_sess,
+     tooltip = "Only has an effect on a 24/7 symbol such as BINANCE:PAXGUSDT. " +
+               "On a gold CFD the bars already stop at the weekend, so this is a no-op.")
+
+// --- Liquidity ---------------------------------------------------------------
+g_liq = "Liquidity"
+i_sweepLookback = input.int(12, "Bars a sweep stays valid", minval = 1, maxval = 100, group = g_liq,
+     tooltip = "A sweep arms the setup. If structure does not shift within this " +
+               "many bars the sweep is discarded.")
+
+// --- Fair value gaps ---------------------------------------------------------
+g_fvg = "Fair value gap"
+i_fvgMinTicks  = input.int(10, "Minimum FVG size (ticks)", minval = 0, group = g_fvg,
+     tooltip = "Filters noise gaps. In ticks, not 'pips' - gold feeds differ in " +
+               "decimal places, so everything is expressed in syminfo.mintick.")
+i_fvgTtlBars   = input.int(20, "FVG lifetime (bars)", minval = 1, group = g_fvg)
+i_requireContig = input.bool(true, "Require contiguous bars", group = g_fvg,
+     tooltip = "Rejects a 3-bar gap that actually straddles the daily break or " +
+               "the weekend, which otherwise reads as a huge fake FVG.")
+
+// --- Risk --------------------------------------------------------------------
+g_risk = "Risk"
+i_riskPct       = input.float(0.5, "Risk per trade (% equity)", minval = 0.01, maxval = 5.0, step = 0.05, group = g_risk)
+i_rr            = input.float(3.0, "Reward:risk target", minval = 0.2, step = 0.1, group = g_risk,
+     tooltip = "Only used when partial exits are OFF. With partials on, the two " +
+               "targets below are used instead.")
+
+// STOP ANCHOR - one of the two highest-leverage settings in the strategy.
+// The entry is the zone midpoint, so anchoring the stop to the SWEEP low can put
+// 1R far away, which pushes the target out of reach and mechanically lowers the
+// hit rate. "zone" is the tightest and is the default; "widest" is the original
+// v1 behaviour, kept so the two can be compared directly.
+i_stopAnchor    = input.string("zone", "Stop anchor", group = g_risk,
+     options = ["zone", "sweep", "widest"],
+     tooltip = "zone   = just beyond the FVG/IFVG boundary (tightest, closest target)\n" +
+               "sweep  = beyond the swept liquidity (most structural, widest)\n" +
+               "widest = whichever of the two is further away (original v1)")
+i_stopBufAtr    = input.float(0.25, "Stop buffer (x ATR)", minval = 0.0, step = 0.05, group = g_risk)
+// MINIMUM STOP WIDTH. Without this, entryLevel=distal puts the entry exactly ON
+// the zone boundary that the stop anchors to, so 1R collapses to the ATR buffer
+// alone - a noise-width stop with a hugely inflated position size. Measured at
+// 1R = 1.21 versus 2.75 normally. Any result from that configuration is an
+// artifact of the geometry, so the setup is skipped instead.
+i_minStopAtr    = input.float(0.3, "Minimum stop width (x ATR)", minval = 0.0, step = 0.05, group = g_risk,
+     tooltip = "Setups whose stop would be tighter than this are SKIPPED rather " +
+               "than taken at a degenerate size. Calibrated: 0.3 blocks the " +
+               "distal geometry while keeping 30 of 32 trades, and profit factor " +
+               "IMPROVED 1.67 -> 1.90. 0.3-0.35 is a plateau, not a fitted point. " +
+               "Above 0.4 it prunes real setups and destabilises.")
+
+// --- Exit management ---------------------------------------------------------
+// PARTIALS ARE OFF BY DEFAULT, reversing an earlier decision that was WRONG.
+//
+// The original argument: at a low win rate the trades that travel most of the way
+// and then reverse decide the system, so banking half at 1R and moving to
+// breakeven converts them from losses into scratches. That assumed the excursion
+// distribution is smooth. It is not - it is BIMODAL.
+//
+// Measured: 71.9% of trades reach 1R, 43.8% reach 2R, 40.6% reach 3R. Almost
+// nothing dies between 2R and 3R, so a trade clearing 2R nearly always runs to 3R
+// - and taking half off at 1R with a breakeven stop truncates exactly the trades
+// that were about to pay for all the others.
+//
+// Removing partials moved profit factor 0.919 -> 1.44 and held in both halves
+// (1.40 / 1.47). With partials off, i_rr does the work.
+g_exit = "Exit management"
+i_usePartial   = input.bool(false, "Take a partial at the first target", group = g_exit)
+i_partialPct   = input.float(50, "Partial size (% of position)", minval = 1, maxval = 99, step = 5, group = g_exit)
+i_partialR     = input.float(1.0, "First target (R)", minval = 0.2, step = 0.1, group = g_exit)
+i_moveBeAfter  = input.bool(true, "Move stop to breakeven after the partial", group = g_exit)
+// Set from MEASURED MFE, not preference: on the first instrumented run 37.5% of
+// trades reached 2R but only 12.5% reached 3R, so a 3R runner was forfeiting the
+// bulk of the distribution to breakeven stops. Re-read the TARGET GEOMETRY rows
+// after any change to the entry or the stop anchor - both move this number.
+i_runnerR      = input.float(2.0, "Runner target (R)", minval = 0.5, step = 0.1, group = g_exit)
+// RUNNER TRAIL. Your measured avg MFE was 2.13R with a tail past 3R, so a fixed
+// target caps the distribution exactly where the money is. A trail gives up some
+// average exit quality to keep the tail. When trailing is on the runner's fixed
+// limit is REMOVED - capping a trailed runner defeats the purpose.
+i_trailMode = input.string("off", "Runner trail (after partial)", group = g_exit,
+     options = ["off", "atr", "structure"],
+     tooltip = "atr       = ratchet the stop to high - N x ATR (never loosens)\n" +
+               "structure = ratchet the stop to the latest opposite swing level\n" +
+               "Trailing replaces the runner's fixed target with an open-ended run.")
+i_trailAtr  = input.float(1.5, "ATR trail multiple", minval = 0.2, step = 0.1, group = g_exit)
+i_maxBarsInTrade = input.int(0, "Time exit after N bars (0 = off)", minval = 0, group = g_exit,
+     tooltip = "With pyramiding = 0 only one position can be open, so a trade that " +
+               "goes nowhere for hours blocks every setup behind it. A time exit " +
+               "recycles that slot. Off by default so it can be tested in isolation.")
+
+// --- Direction ---------------------------------------------------------------
+// Gold trended hard through 2025-26. If shorts are systematically fading a bull
+// market, disabling them is a one-click improvement - and the funnel already
+// reports long and short separately so the asymmetry is visible.
+i_direction = input.string("both", "Trade direction", group = g_risk,
+     options = ["both", "long only", "short only"])
+// Raised from 8. The counter used to be reset on EVERY bar the setup stayed
+// armed, so the TTL never actually counted down and 8 was meaningless. Now that
+// it measures from the first bar of the setup, it needs a realistic value.
+i_orderTtlBars  = input.int(20, "Cancel unfilled entry after (bars)", minval = 1, group = g_risk)
+
+// WHERE in the zone to rest the limit. The midpoint (consequent encroachment) is
+// the ICT convention, but it only fills if price retraces halfway into the gap.
+// "proximal" rests at the near edge - it fills far more often at a slightly
+// worse price, which is the right trade when fills are the bottleneck.
+i_entryLevel = input.string("mid", "Entry level in zone", group = g_risk,
+     options = ["proximal", "mid", "distal"],
+     tooltip = "proximal = near edge, fills most often\n" +
+               "mid      = consequent encroachment / gap midpoint (ICT default)\n" +
+               "distal   = far edge, best price, fills least often")
+i_maxTradesDay  = input.int(6, "Max entries per day", minval = 1, group = g_risk,
+     tooltip = "Also protects the live alert: TradingView STOPS an alert that " +
+               "fires more than 15 times in 3 minutes, and entry+exit are two " +
+               "order-fill events each.")
+i_cooldownBars  = input.int(5, "Cooldown after a trade (bars)", minval = 0, group = g_risk)
+
+// --- Order flow (see 70-orderflow.pine for why this is off by default) -------
+g_of = "Order flow (experimental)"
+i_useOfFilter = input.bool(false, "Require tick-delta agreement", group = g_of,
+     tooltip = "OFF by default and deliberately so. Spot XAUUSD has NO real " +
+               "traded volume on TradingView - FOREX.COM and TVC CFDs carry no " +
+               "volume at all, and where forex volume exists (OANDA, Capital.com) " +
+               "it is broker TICK COUNT, not contracts. This filter is a proxy " +
+               "built on that tick count. Read 70-orderflow.pine before enabling.")
+i_ofLtf       = input.timeframe("1", "Intrabar timeframe for delta", group = g_of)
+
+// --- Inverse FVG (IFVG) ------------------------------------------------------
+// An FVG that gets violated flips polarity and becomes a zone in the OTHER
+// direction. This is an ADDITIONAL ENTRY TRIGGER, not a filter - it adds setups
+// in the failed-move case the base logic ignores, so it grows the sample rather
+// than shrinking it. That distinction matters: filters cut trade count, and with
+// a marginal edge a smaller sample is worse evidence, not better.
+g_ifvg = "Inverse FVG"
+i_useIfvg     = input.bool(true, "Enable IFVG entries", group = g_ifvg,
+     tooltip = "A bearish FVG that price CLOSES above becomes a bullish support " +
+               "zone (and vice versa). Entry is the flipped zone's midpoint.")
+i_ifvgTtlBars = input.int(30, "IFVG lifetime (bars)", minval = 1, group = g_ifvg)
+
+// --- Higher-timeframe order block / breaker (optional FILTER) ----------------
+// Defaults to OFF deliberately. This is a filter, so it can only reduce trade
+// count - enable it, re-run, and compare against the funnel before keeping it.
+//
+// DEFINITIONS USED HERE (the community genuinely disagrees, so they are stated
+// explicitly rather than left implied):
+//   order block   = the last opposing HTF candle before a displacement candle
+//                   that CLOSES beyond that candle's extreme. Zone = its full
+//                   high-low range.
+//   breaker block = an order block that price has traded THROUGH, then flipped
+//                   polarity - the same idea as an IFVG, one timeframe up.
+g_htfz = "HTF order block (optional)"
+i_htfZoneMode = input.string("off", "HTF zone filter", group = g_htfz,
+     options = ["off", "order block", "breaker block"],
+     tooltip = "Requires the entry price to sit inside an HTF zone. A filter: " +
+               "expect fewer trades. Measure before keeping.")
+i_htfZoneTf  = input.timeframe("60", "HTF zone timeframe", group = g_htfz)
+i_htfZoneTol = input.float(0.25, "Zone tolerance (x ATR)", minval = 0.0, step = 0.05, group = g_htfz)
+
+// --- DXY confirmation --------------------------------------------------------
+// The only filter here that brings genuinely ORTHOGONAL information. Everything
+// else slices the same gold price action; the dollar is a different instrument
+// with a real economic link - gold is priced in USD, so a strengthening dollar
+// is a mechanical headwind. That makes this the most defensible added concept,
+// and it is what SMT divergence is actually for (DXY is a far better partner for
+// gold than silver is).
+g_dxy = "DXY confirmation"
+i_dxyMode = input.string("off", "DXY filter", group = g_dxy,
+     options = ["off", "trend", "smt"],
+     tooltip = "trend = only long gold while the dollar is below its own EMA, " +
+               "only short gold while it is above (inverse correlation).\n" +
+               "smt   = divergence. Gold makes a lower low but the dollar FAILS " +
+               "to make the matching higher high, so the move is unconfirmed and " +
+               "likely a stop run rather than a trend.")
+i_dxySym    = input.symbol("TVC:DXY", "Dollar symbol", group = g_dxy)
+i_dxyEmaLen = input.int(50, "DXY EMA length", minval = 2, group = g_dxy)
+i_smtLen    = input.int(20, "SMT swing lookback (bars)", minval = 3, group = g_dxy)
+
+// --- Volatility regime -------------------------------------------------------
+// ATR against its own 100-bar mean, so it is scale-free. Read the attribution
+// table's "vol regime" row before choosing a side - a reversal setup usually
+// pays in one regime and bleeds in the other, but which is an empirical question.
+g_vol = "Volatility regime"
+i_volRegime = input.string("both", "Trade which regime", group = g_vol,
+     options = ["both", "high only", "low only"],
+     tooltip = "high = ATR above its 100-bar mean (expansion), low = below (chop).")
+
+// --- Filter toggles (for measuring what each gate costs) ---------------------
+// Every restrictive filter is switchable so its cost in trade count can be
+// MEASURED rather than guessed. Turn one off, re-run, read the funnel table.
+g_filt = "Filters"
+i_usePdFilter = input.bool(true, "Require entry in discount/premium", group = g_filt,
+     tooltip = "Tests whether the LIMIT ENTRY PRICE sits in the discount (longs) " +
+               "or premium (shorts) half of the dealing range - the leg from the " +
+               "swept liquidity to the expansion extreme. Not where price is now.")
+i_requireSweep = input.bool(true, "Require a liquidity sweep", group = g_filt)
+i_requireChoch = input.bool(true, "Require a structure shift (CHoCH)", group = g_filt)
+i_requireFvg   = input.bool(true, "Require a fair value gap", group = g_filt,
+     tooltip = "NOTE: a LIVE zone is always required to place an order, because " +
+               "the zone supplies the entry price. Turning this off only relaxes " +
+               "the funnel gate - it cannot make the strategy trade without a " +
+               "zone, and it must never resurrect an expired one.")
+
+// --- Diagnostics -------------------------------------------------------------
+g_diag = "Diagnostics"
+i_showFunnel = input.bool(true, "Show signal funnel table", group = g_diag,
+     tooltip = "Counts how many bars survive each gate across the whole backtest. " +
+               "When a strategy produces too few trades this tells you WHICH " +
+               "condition is killing them instead of guessing.")
+
+// --- Visuals -----------------------------------------------------------------
+g_viz = "Visuals"
+i_showFvg      = input.bool(true, "Draw FVGs", group = g_viz)
+i_showStruct   = input.bool(true, "Draw structure levels", group = g_viz)
+i_showKz       = input.bool(true, "Shade killzones", group = g_viz)
+
+// =============================================================================
+//  SIMPLIFIED ZONE MODEL  (alternative entry model)
+// =============================================================================
+//  A different thesis from the ICT stack above. Instead of requiring a sweep,
+//  a structure shift, a gap and a discount to line up, this waits for price to
+//  reach a FRESH higher-timeframe zone and then asks the oscillators one
+//  question: is this zone going to hold, or break?
+//
+//  Selectable rather than replacing the ICT model, because that model currently
+//  measures PF 1.90 on the exported data and swapping it out untested would
+//  discard the only calibrated result in the project. Run both, compare.
+// =============================================================================
+g_model = "Entry model"
+i_entryModel = input.string("zones", "Entry model", group = g_model,
+     options = ["ict", "zones"],
+     tooltip = "ict   = sweep + CHoCH + FVG + discount (the original stack)\n" +
+               "zones = fresh HTF order block / FVG / IFVG + oscillator confirmation")
+
+// --- Zone sources -------------------------------------------------------------
+// Order blocks come from the SLOWER pair and fair value gaps from the faster one,
+// because an OB is a structural level worth respecting at coarse resolution while
+// a gap is an execution-grade level that goes stale quickly.
+g_zones = "Zones (higher timeframe)"
+i_obTf1  = input.timeframe("60", "Order block TF 1", group = g_zones)
+i_obTf2  = input.timeframe("30", "Order block TF 2", group = g_zones)
+i_fvgTf1 = input.timeframe("60", "FVG / IFVG TF 1", group = g_zones)
+i_fvgTf2 = input.timeframe("15", "FVG / IFVG TF 2", group = g_zones)
+
+// FRESH means untouched. A zone is consumed the first time price trades into it -
+// the reaction that matters is the FIRST test, and a level price has already
+// worked through is not the same object even though it still plots.
+i_freshOnly  = input.bool(true, "Only trade fresh (untouched) zones", group = g_zones)
+i_zoneTtl    = input.int(500, "Zone lifetime (chart bars)", minval = 20, group = g_zones)
+i_maxZones   = input.int(24, "Max tracked zones", minval = 4, maxval = 60, group = g_zones)
+i_zoneMinAtr = input.float(0.15, "Minimum zone height (x ATR)", minval = 0.0, step = 0.05, group = g_zones,
+     tooltip = "Rejects hairline zones that are really just noise.")
+
+// --- Moving averages ----------------------------------------------------------
+g_ema = "EMA ribbon"
+i_emaFast = input.int(4,  "EMA fast", minval = 1, group = g_ema)
+i_emaMid  = input.int(13, "EMA mid",  minval = 1, group = g_ema)
+i_emaSlow = input.int(75, "EMA slow", minval = 2, group = g_ema)
+
+// --- Break vs reverse ---------------------------------------------------------
+// The question this model exists to answer. Price reaching a zone is not a trade;
+// price reaching a zone EXHAUSTED is. Oversold-and-turning says the sellers are
+// spent and the zone should hold. Oversold-and-still-falling says the zone is
+// about to be broken, and that is the trade to skip - not to fade.
+g_osc = "Break vs reverse (RSI + Stochastic)"
+i_rsiLen     = input.int(14, "RSI length", minval = 2, group = g_osc)
+i_rsiOs      = input.int(40, "RSI oversold", minval = 1, maxval = 50, group = g_osc)
+i_rsiOb      = input.int(60, "RSI overbought", minval = 50, maxval = 99, group = g_osc)
+i_stochLen   = input.int(14, "Stochastic length", minval = 2, group = g_osc)
+i_stochK     = input.int(3,  "Stochastic %K smoothing", minval = 1, group = g_osc)
+i_stochD     = input.int(3,  "Stochastic %D smoothing", minval = 1, group = g_osc)
+i_stochOs    = input.int(25, "Stochastic oversold", minval = 1, maxval = 50, group = g_osc)
+i_stochOb    = input.int(75, "Stochastic overbought", minval = 50, maxval = 99, group = g_osc)
+i_minRevScore = input.int(2, "Reversal score needed (0-4)", minval = 0, maxval = 4, group = g_osc,
+     tooltip = "Four independent votes that the zone will HOLD rather than break:\n" +
+               "  1. RSI at its extreme AND turning back\n" +
+               "  2. Stochastic at its extreme AND %K crossing %D\n" +
+               "  3. Price on the correct side of the slow EMA\n" +
+               "  4. Fast EMA on the correct side of the mid EMA\n" +
+               "Higher = stricter, fewer trades. Sweep this before trusting it.")
+
+// --- Zone visuals -------------------------------------------------------------
+i_showZones = input.bool(true, "Highlight zones", group = g_viz)
+
+// --- Alerts -------------------------------------------------------------------
+// Fires on the FIRST touch of a zone, using the same freshness flag the entry
+// model uses - so the alert and the strategy agree on what "touched" means
+// rather than each having their own idea.
+g_alerts = "Alerts"
+i_alertZoneTouch = input.bool(true, "Alert when price touches a zone", group = g_alerts)
+i_alertZoneKinds = input.string("order blocks only", "Which zones alert", group = g_alerts,
+     options = ["order blocks only", "all zones"],
+     tooltip = "Order blocks are the coarse structural levels. Including every FVG " +
+               "and inverse FVG produces far more alerts - and TradingView STOPS " +
+               "an alert that fires more than 15 times in 3 minutes.")
